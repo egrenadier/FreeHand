@@ -22,6 +22,41 @@ from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
 
+ACP_MODES: tuple[dict[str, str], ...] = (
+    {"id": "full-access", "name": "Full access", "description": "Run bash and edits without approval prompts."},
+    {"id": "auto-accept-edits", "name": "Auto-accept edits",
+     "description": "Run edit_file automatically; request permission for bash."},
+    {"id": "approval-required", "name": "Approval required",
+     "description": "Request permission before running bash or edit_file."},
+)
+ACP_MODE_IDS = {m["id"] for m in ACP_MODES}
+
+
+def _parse_models_spec(raw: Any) -> list[dict[str, str]]:
+    """Parse model specs from config list or comma-separated `slug` / `slug=Name` string."""
+    items: list[Any] = []
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, list):
+        items = raw
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, dict):
+            mid = str(item.get("modelId") or item.get("id") or item.get("slug") or "").strip()
+            name = str(item.get("name") or mid).strip()
+        elif isinstance(item, str):
+            if "=" in item:
+                mid, name = (p.strip() for p in item.split("=", 1))
+            else:
+                mid = name = item.strip()
+        else:
+            continue
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append({"modelId": mid, "name": name or mid})
+    return out
+
 
 class RpcError(Exception):
     def __init__(self, code: int, message: str):
@@ -84,18 +119,172 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
 
 
 class Conversation:
-    def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
+    def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None],
+                 request_client: Callable[[str, dict[str, Any], threading.Event], dict[str, Any] | None] | None = None):
         self.ctl, self.broker, self.write = ctl, broker, write
+        self._request_client = request_client
         self.lock = threading.RLock()
         self.active = False
         self.cancelled = False
         self.cancel_done = threading.Event()
         self.cancel_done.set()
+        self._perm_cancel = threading.Event()
         self.status = "error"
         self.tool: str | None = None
+        self.tool_name: str = ""
         self.output = ""
         self.finished: threading.Thread | None = None
+        self.allowed_tools: set[str] = set()
+        self._extra_models: list[dict[str, str]] = []
+        agent = getattr(ctl, "agent", None)
+        cfg = agent.cfg if agent is not None else {}
+        init_mode = str(cfg.get("acp_mode") or os.environ.get("FREEHAND_ACP_MODE") or "full-access").strip()
+        self.mode = init_mode if init_mode in ACP_MODE_IDS else "full-access"
+        if agent is not None and request_client is not None:
+            agent.pre_bash_hook = self._approve_bash
+            agent.pre_edit_hook = self._approve_edit
         ctl.listeners.append(self.event)
+
+    def _cfg(self) -> dict[str, Any]:
+        agent = getattr(self.ctl, "agent", None)
+        return agent.cfg if agent is not None else {}
+
+    def _current_model(self) -> str:
+        pending = getattr(self.ctl, "pending", {})
+        return str(pending.get("model") or self._cfg().get("model") or "default")
+
+    def _current_effort(self) -> str:
+        pending = getattr(self.ctl, "pending", {})
+        return str(pending.get("reasoning_effort") or self._cfg().get("reasoning_effort") or "")
+
+    def available_models(self) -> list[dict[str, str]]:
+        cfg = self._cfg()
+        cur = self._current_model()
+        models: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def add(entries: list[dict[str, str]]) -> None:
+            for e in entries:
+                if e["modelId"] not in seen:
+                    seen.add(e["modelId"])
+                    models.append(e)
+
+        add(_parse_models_spec(cfg.get("acp_models")))
+        add(_parse_models_spec(os.environ.get("FREEHAND_ACP_MODELS", "")))
+        add(self._extra_models)
+        if cur and cur not in seen:
+            models.insert(0, {"modelId": cur, "name": cur})
+        return models
+
+    def models_state(self) -> dict[str, Any]:
+        return {"currentModelId": self._current_model(), "availableModels": self.available_models()}
+
+    def modes_state(self) -> dict[str, Any]:
+        return {"currentModeId": self.mode, "availableModes": [dict(m) for m in ACP_MODES]}
+
+    def config_options(self) -> list[dict[str, Any]]:
+        cfg = self._cfg()
+        cur_model = self._current_model()
+        models = self.available_models()
+        opts: list[dict[str, Any]] = [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": cur_model,
+                "options": [{"value": m["modelId"], "name": m["name"]} for m in models],
+            }
+        ]
+        efforts = session.model_efforts(cfg, cur_model) if cfg else []
+        if efforts:
+            cur_eff = self._current_effort()
+            if cur_eff not in efforts:
+                cur_eff = str(session.fit_effort(cur_eff, efforts) or efforts[0])
+            opts.append({
+                "id": "thought_level",
+                "name": "Reasoning effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": cur_eff,
+                "options": [{"value": e, "name": e} for e in efforts],
+            })
+        opts.append({
+            "id": "mode",
+            "name": "Permissions",
+            "category": "mode",
+            "type": "select",
+            "currentValue": self.mode,
+            "options": [{"value": m["id"], "name": m["name"], "description": m["description"]} for m in ACP_MODES],
+        })
+        return opts
+
+    def set_model(self, model_id: str) -> None:
+        if model_id not in {m["modelId"] for m in self.available_models()}:
+            self._extra_models.append({"modelId": model_id, "name": model_id})
+        self.ctl.configure("model", model_id, persist_global=False)
+        self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
+
+    def set_effort(self, effort: str) -> None:
+        self.ctl.configure("reasoning_effort", effort, persist_global=False)
+        self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
+
+    def set_mode(self, mode_id: str) -> None:
+        if mode_id not in ACP_MODE_IDS:
+            raise RpcError(-32602, f"Unknown mode: {mode_id}")
+        with self.lock:
+            self.mode = mode_id
+            if mode_id != "full-access":
+                self.allowed_tools.clear()
+        self.update(sessionUpdate="current_mode_update", currentModeId=mode_id)
+        self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
+
+    def _needs_permission(self, tool_name: str) -> bool:
+        if self.mode == "full-access" or tool_name in self.allowed_tools:
+            return False
+        if self.mode == "auto-accept-edits" and tool_name == "edit_file":
+            return False
+        return True
+
+    def _ask_permission(self, tool_name: str, title: str, kind: str, raw_input: dict[str, Any]) -> str | None:
+        if not self._needs_permission(tool_name) or self._request_client is None:
+            return None
+        params = {
+            "sessionId": self.ctl.dir.name,
+            "toolCall": {
+                "toolCallId": self.tool or uuid.uuid4().hex,
+                "title": title,
+                "kind": kind,
+                "status": "pending",
+                "rawInput": raw_input,
+            },
+            "options": [
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow_always", "name": f"Allow {tool_name} in session", "kind": "allow_always"},
+                {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+            ],
+        }
+        res = self._request_client("session/request_permission", params, self._perm_cancel)
+        if not isinstance(res, dict):
+            return "cancelled before permission was granted"
+        outcome = res.get("outcome")
+        if not isinstance(outcome, dict) or outcome.get("outcome") != "selected":
+            return "denied or cancelled by user"
+        choice = outcome.get("optionId")
+        if choice == "allow_always":
+            with self.lock:
+                self.allowed_tools.add(tool_name)
+            return None
+        if choice == "allow_once":
+            return None
+        return "denied by user"
+
+    def _approve_bash(self, cmd: str) -> str | None:
+        return self._ask_permission("bash", cmd[:120] or "bash", "execute", {"command": cmd})
+
+    def _approve_edit(self, args: dict[str, Any]) -> str | None:
+        title = str(args.get("description") or args.get("resolved_path") or args.get("path") or "edit_file")
+        return self._ask_permission("edit_file", title, "edit", args)
 
     def update(self, **update: Any) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update",
@@ -110,13 +299,35 @@ class Conversation:
         self.output = ""
         args = event.get("args") or {}
         name = event.get("name", "tool")
+        self.tool_name = name
+        kind = "execute" if name == "bash" else ("edit" if name == "edit_file" else "other")
+        extra: dict[str, Any] = {}
+        if name == "edit_file" and isinstance(args.get("path"), str) and args["path"].strip():
+            raw = Path(args["path"].strip())
+            if not raw.is_absolute():
+                raw = Path(self._cfg().get("workdir") or ".") / raw
+            extra["locations"] = [{"path": str(raw.resolve())}]
         self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
-                    kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+                    kind=kind, status="in_progress", rawInput=args, **extra)
 
-    def tool_update(self, text: str, status: str) -> None:
+    def tool_update(self, text: str, status: str, diff: dict[str, Any] | None = None) -> None:
         if self.tool:
-            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
-                        content=[{"type": "content", "content": {"type": "text", "text": text}}])
+            blocks: list[dict[str, Any]] = []
+            if diff and isinstance(diff.get("path"), str):
+                blocks.append({"type": "diff", "path": diff["path"],
+                               "oldText": diff.get("oldText"), "newText": str(diff.get("newText") or "")})
+            blocks.append({"type": "content", "content": {"type": "text", "text": text}})
+            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status, content=blocks)
+
+    def _emit_usage(self, data: dict[str, Any]) -> None:
+        used = max(0, int(data.get("last_context_tokens") or 0))
+        size = int(data.get("context_window") or 0)
+        if size <= 0:
+            return
+        upd: dict[str, Any] = {"sessionUpdate": "usage_update", "used": used, "size": size}
+        if data.get("cost_known"):
+            upd["cost"] = {"amount": float(data.get("cost_usd") or 0.0), "currency": "USD"}
+        self.update(**upd)
 
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
@@ -134,8 +345,12 @@ class Conversation:
                 self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
                 self.tool_update(self.output, "in_progress")
             elif kind == "tool_end":
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed",
+                                 diff=event.get("diff"))
                 self.tool = None
+                self.tool_name = ""
+            elif kind == "usage":
+                self._emit_usage(event)
             elif kind == "turn_end":
                 self.status = event["status"]
                 if self.status not in ("replied", "interrupted", "error"):
@@ -149,6 +364,7 @@ class Conversation:
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
             self.active, self.cancelled, self.status = True, False, "error"
+            self._perm_cancel.clear()
         try:
             self.ctl.send(text, images)
         except Exception:
@@ -186,6 +402,7 @@ class Conversation:
             if not self.active:
                 return
             self.cancelled = True
+            self._perm_cancel.set()
             self.cancel_done.clear()
         try:
             self.ctl.interrupt()
@@ -227,6 +444,26 @@ class Server:
         self.sessions: dict[str, Conversation] = {}
         self.pending: set[Any] = set()
         self.lock = threading.Lock()
+        self._client_seq = 0
+        self._client_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+
+    def request_client(self, method: str, params: dict[str, Any],
+                       cancel_event: threading.Event) -> dict[str, Any] | None:
+        with self.lock:
+            self._client_seq += 1
+            cid = f"fh-{self._client_seq}"
+            ev = threading.Event()
+            box: dict[str, Any] = {}
+            self._client_waiters[cid] = (ev, box)
+        self.write({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+        try:
+            while not ev.wait(0.05):
+                if cancel_event.is_set():
+                    return None
+            return box.get("result") if "result" in box else None
+        finally:
+            with self.lock:
+                self._client_waiters.pop(cid, None)
 
     def finish(self, rid: Any, reply: dict[str, Any]) -> None:
         with self.lock:
@@ -239,6 +476,15 @@ class Server:
         except (ValueError, UnicodeDecodeError):
             self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             return
+        if isinstance(msg, dict) and msg.get("jsonrpc") == "2.0" and "method" not in msg and "id" in msg:
+            key = str(msg["id"])
+            with self.lock:
+                waiter = self._client_waiters.get(key)
+            if waiter is not None:
+                ev, box = waiter
+                box.update(msg)
+                ev.set()
+                return
         if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str)
                 or ("id" in msg and type(msg["id"]) not in (int, str, type(None)))):
             self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
@@ -292,7 +538,8 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/prompt", "session/cancel", "session/set_model",
+                          "session/set_mode", "session/set_config_option"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -300,6 +547,22 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_model":
+            conv.set_model(string(params, "modelId"))
+        elif method == "session/set_mode":
+            conv.set_mode(string(params, "modeId"))
+        elif method == "session/set_config_option":
+            cid = string(params, "configId") if "configId" in params else string(params, "id")
+            val = string(params, "value")
+            if cid == "model":
+                conv.set_model(val)
+            elif cid == "thought_level":
+                conv.set_effort(val)
+            elif cid == "mode":
+                conv.set_mode(val)
+            else:
+                raise RpcError(-32602, f"Unknown config option: {cid}")
+            return {"configOptions": conv.config_options()}
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
@@ -344,7 +607,7 @@ class Server:
                                    "The current server list replaces the earlier list.\n"
                                    + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
                                    + "\n</context>")
-            conv = Conversation(ctl, broker, self.write)
+            conv = Conversation(ctl, broker, self.write, request_client=self.request_client)
             if load:
                 conv.replay()
             self.sessions[directory.name] = conv
@@ -354,9 +617,13 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        state = {"models": conv.models_state(), "modes": conv.modes_state(), "configOptions": conv.config_options()}
+        return state if load else {"sessionId": directory.name, **state}
 
     def close(self) -> None:
+        with self.lock:
+            for ev, _ in self._client_waiters.values():
+                ev.set()
         for conv in self.sessions.values():
             conv.cancel()
         for conv in self.sessions.values():

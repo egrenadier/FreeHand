@@ -447,7 +447,13 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            elif data["name"] == "edit_file":
+                ok = output.startswith(("edit_file: created ", "edit_file: updated "))
+            extra = {"diff": data["diff"]} if data.get("diff") else {}
+            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status,
+                       **extra})
+        elif kind == "usage":
+            self.emit({"type": "usage", **data})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -1085,7 +1091,7 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
+    def configure(self, key: str, value: Any, *, persist_global: bool = True) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
         if key == "reasoning_effort":
@@ -1128,7 +1134,8 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
+        if persist_global:
+            if key in ("model", "reasoning_effort"):
+                session.save_session_setting(self.agent.cfg, key, value)
+            else:
+                session.save_setting(key, value)

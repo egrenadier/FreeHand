@@ -157,6 +157,22 @@ PRICING: dict[str, dict[str, Any]] = {
     "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
                  "long_above": 200_000},
     "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
+    # OpenUncensored abliterated builds (openuncensored.com, Dec 2026): input, cached input, cache write, output.
+    "deepseek-v4.1-flash-1017-uncensored": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-uncensored-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-uncensored": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-uncensored-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-heretic": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-heretic-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "glm-5.3-flash-uncensored": _per_million(0.11, 0.045, 0.11, 0.45),
+    "glm-5.3-uncensored": _per_million(0.39, 0.045, 0.39, 1.32),
+    "kimi-k3.1-pro-uncensored": _per_million(1.50, 0.25, 1.50, 3.00),
+    "ergo-uncensored": _per_million(1.10, 0.11, 1.10, 3.33),
+    "inkling-2-small-uncensored": _per_million(0.60, 0.06, 0.60, 2.40),
+    "inkling-2-mini-uncensored": _per_million(0.15, 0.015, 0.15, 0.60),
+    "qwen3.8-27b-uncensored-fast": _per_million(0.25, 0.04, 0.25, 1.20),
+    "qwen3.8-27b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
+    "qwen4-35b-a3b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
 }
 
 
@@ -225,6 +241,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
+    "enable_edit_tool": False,
+    "bash_deny_patterns": [],
+    "cache_aware_compaction": False,
+    "compaction_hint_ratio": 0.6,
+    "model_pricing": None,
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
@@ -318,6 +339,31 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
     ]
 
 
+def edit_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "edit_file",
+        "description": (
+            "Edit a text file by replacing an exact substring, or create/overwrite a file when old_text is empty. "
+            "Prefer edit_file over bash heredocs for clean source edits and diffs."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
+                "old_text": {"type": "string",
+                             "description": "Exact existing text to replace; empty string writes a new file"},
+                "new_text": {"type": "string", "description": "Replacement text"},
+                "replace_all": {"type": "boolean",
+                                "description": "Replace every occurrence of old_text (default false)"},
+                "description": {"type": "string", "description": "Concise description of the edit"},
+            },
+            "required": ["path", "old_text", "new_text", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
 TOOLS: list[dict[str, Any]] = tool_specs("root")
 
 
@@ -363,7 +409,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {"bash": ("command",), "edit_file": ("path", "old_text", "new_text")}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -749,7 +795,9 @@ class Agent:
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
+        self.pre_edit_hook: Callable[[dict[str, Any]], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
+        self._last_edit_diff: dict[str, Any] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -760,7 +808,10 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        specs = tool_specs(self.user)
+        if self.cfg.get("enable_edit_tool"):
+            specs.append(edit_tool_spec())
+        return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -1353,7 +1404,7 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+        pr = self._pricing_for(priced)
         m = self.meta
         reported_cost = u.get("cost_usd")
         if pr:
@@ -1385,6 +1436,27 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        self.observe("usage", input_tokens=inp, cached_tokens=cached, output_tokens=out,
+                     last_context_tokens=m["last_context_tokens"], context_window=self.cfg.get("context_window"),
+                     cost_usd=m["cost_usd"], cost_known=m.get("cost_known", True))
+
+    def _pricing_for(self, priced: str) -> dict[str, Any] | None:
+        if self.cfg.get("pricing_per_token"):
+            return self.cfg["pricing_per_token"]
+        custom = self.cfg.get("model_pricing")
+        if isinstance(custom, dict):
+            bm = base_model(priced)
+            for key in (priced, priced.lower(), bm, bm.lower()):
+                entry = custom.get(key)
+                if isinstance(entry, dict):
+                    if "input_per_m" in entry or "output_per_m" in entry:
+                        inp_m = float(entry.get("input_per_m", 0))
+                        return _per_million(inp_m, float(entry.get("cached_input_per_m", 0)),
+                                            float(entry.get("cache_write_per_m", inp_m)),
+                                            float(entry.get("output_per_m", 0)))
+                    return entry
+        return (PRICING.get(priced) or PRICING.get(priced.lower())
+                or PRICING.get(base_model(priced)) or cached_pricing(priced))
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1505,6 +1577,10 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        policy_hit = self._check_bash_policy(cmd)
+        if policy_hit:
+            self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit, command=cmd[:500])
+            return f"bash: blocked by policy (matched {policy_hit!r}); the command was not run"
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -1569,6 +1645,73 @@ class Agent:
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
+    def _check_bash_policy(self, cmd: str) -> str | None:
+        patterns: list[str] = []
+        configured = self.cfg.get("bash_deny_patterns")
+        if isinstance(configured, list):
+            patterns.extend(str(p) for p in configured if isinstance(p, str) and p)
+        raw_env = os.environ.get("FREEHAND_DENY_PATTERNS", "").strip()
+        if raw_env:
+            if raw_env.startswith("["):
+                try:
+                    parsed = json.loads(raw_env)
+                    if isinstance(parsed, list):
+                        patterns.extend(str(p) for p in parsed if isinstance(p, str) and p)
+                except ValueError:
+                    patterns.append(raw_env)
+            else:
+                patterns.extend(line.strip() for line in raw_env.splitlines() if line.strip())
+        for pat in patterns:
+            try:
+                if re.search(pat, cmd):
+                    return pat
+            except re.error:
+                if pat in cmd:
+                    return pat
+        return None
+
+    def tool_edit_file(self, args: dict[str, Any], k: int) -> str:
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):
+            self._check_cancel()
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return "edit_file: path must be non-empty; nothing was changed"
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if self.pre_edit_hook:
+            blocked = self.pre_edit_hook({**args, "resolved_path": str(target)})
+            if blocked:
+                return f"edit_file: blocked by hook: {blocked}"
+        old_text = str(args.get("old_text") or "")
+        new_text = str(args.get("new_text") or "")
+        replace_all = bool(args.get("replace_all", False))
+        existed = target.is_file()
+        before = target.read_text(encoding="utf-8") if existed else None
+        if old_text == "":
+            after = new_text
+        else:
+            if not existed or before is None:
+                return f"edit_file: {target} does not exist; pass old_text='' to create it"
+            count = before.count(old_text)
+            if count == 0:
+                return f"edit_file: old_text not found in {target}; nothing was changed"
+            if count > 1 and not replace_all:
+                return f"edit_file: old_text matched {count} times in {target}; add context or set replace_all=true"
+            after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.freehand.{os.getpid()}.tmp")
+        tmp.write_text(after, encoding="utf-8")
+        os.replace(tmp, target)
+        self.meta["patches"] = self.meta.get("patches", 0) + 1
+        self._last_edit_diff = {"path": str(target), "oldText": before, "newText": after}
+        self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
+        action = "created" if not existed else "updated"
+        return f"edit_file: {action} {target} ({len(after)} chars)"
+
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
@@ -1591,9 +1734,16 @@ class Agent:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+        hint = ""
+        if self.cfg.get("cache_aware_compaction"):
+            win = int(self.cfg.get("context_window") or 0)
+            ratio = float(self.cfg.get("compaction_hint_ratio") or 0.6)
+            limit = int(win * ratio) if win > 0 else 180_000
+            if m["last_context_tokens"] >= limit:
+                hint = f" | [context >= {limit:,}: compact transcript.json now]"
         return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+                f"{(now() - m['t0']) / 60:.1f} min elapsed{hint}")
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -1827,10 +1977,13 @@ class Agent:
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                self._last_edit_diff = None
                 if result is None:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif name == "edit_file" and self.cfg.get("enable_edit_tool"):
+                            result = self.tool_edit_file(args, k)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -1839,7 +1992,8 @@ class Agent:
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                extra = {"diff": self._last_edit_diff} if self._last_edit_diff else {}
+                self.observe("tool_end", name=name, args=args, result=result, **extra)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
