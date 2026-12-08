@@ -380,15 +380,15 @@ def read_tool_spec() -> dict[str, Any]:
         "type": "function",
         "name": "read_file",
         "description": (
-            "Read a bounded slice of a text file with line numbers (default up to 200 lines, max 250). "
-            "Prefer read_file over bash cat/sed for clean file inspection."
+            "Read a text file with line numbers (default up to 400 lines, max 1000 per call). "
+            "Prefer read_file over bash cat/sed/nl/head, and batch multiple read_file calls in one turn."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
                 "start_line": {"type": "integer", "description": "1-based starting line (default 1)"},
-                "end_line": {"type": "integer", "description": "1-based inclusive end line (optional)"},
+                "end_line": {"type": "integer", "description": "1-based inclusive end line (optional, max 1000 lines)"},
                 "description": {"type": "string", "description": "Concise description of what is being read"},
             },
             "required": ["path", "description"],
@@ -402,7 +402,8 @@ def grep_tool_spec() -> dict[str, Any]:
         "type": "function",
         "name": "grep_files",
         "description": (
-            "Search files with ripgrep/regex and return bounded file:line matches (max 50 default, 200 cap). "
+            "Search files with ripgrep/regex and return bounded file:line matches (default 50, max 200). "
+            "Supports glob, exclude_glob (e.g. '*_test.go'), ignore_case, context_lines, and files_only. "
             "Prefer grep_files over bash rg/grep."
         ),
         "parameters": {
@@ -410,7 +411,11 @@ def grep_tool_spec() -> dict[str, Any]:
             "properties": {
                 "pattern": {"type": "string", "description": "Regex pattern to search for"},
                 "path": {"type": "string", "description": "Directory or file to search (default workdir)"},
-                "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.py'"},
+                "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.go' or '*.py'"},
+                "exclude_glob": {"type": "string", "description": "Optional exclude glob, e.g. '*_test.go'"},
+                "ignore_case": {"type": "boolean", "description": "Case-insensitive search (default false)"},
+                "context_lines": {"type": "integer", "description": "Context lines around each match (0-5, default 0)"},
+                "files_only": {"type": "boolean", "description": "Return matching file paths only (default false)"},
                 "max_results": {"type": "integer", "description": "Max matches to return (1-200, default 50)"},
                 "description": {"type": "string", "description": "Concise description of the search"},
             },
@@ -1879,16 +1884,21 @@ class Agent:
         total = len(lines)
         start = max(1, int(args.get("start_line") or 1))
         end_arg = args.get("end_line")
-        end = int(end_arg) if end_arg is not None else min(total, start + 199)
-        if end - start + 1 > 250:
-            end = start + 249
+        end = int(end_arg) if end_arg is not None else min(total, start + 399)
+        if end - start + 1 > 1000:
+            end = start + 999
         end = min(total, max(start - 1, end))
         shown = [f"{i}: {lines[i - 1][:500]}" for i in range(start, end + 1)]
-        header = f"[read_file {target}: lines {start}-{end} of {total}]"
+        cwd_res = cwd.resolve()
+        try:
+            label = str(target.relative_to(cwd_res))
+        except ValueError:
+            label = str(target)
+        header = f"[read_file {label}: lines {start}-{end} of {total}]"
         if end < total:
-            header += f" ({total - end} more lines)"
+            header += f" ({total - end} more lines; next start_line={end + 1})"
         out = header + ("\n" + "\n".join(shown) if shown else "\n(empty)")
-        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        limit = max(int(self.cfg.get("tool_output_max_chars") or 40000), 36000)
         with self._state_lock:
             self.journal("tool_result", tool="read_file", path=str(target), lines=len(shown), total=total)
         return truncate_middle(out, limit, None)
@@ -1898,6 +1908,7 @@ class Agent:
         if not pattern:
             return "grep_files: pattern must be non-empty"
         cwd = Path(self.cfg.get("workdir") or "/app")
+        cwd_res = cwd.resolve()
         raw_path = str(args.get("path") or ".").strip()
         target = Path(raw_path)
         if not target.is_absolute():
@@ -1907,45 +1918,95 @@ class Agent:
             return f"grep_files: {target} does not exist"
         max_res = min(200, max(1, int(args.get("max_results") or 50)))
         glob_pat = str(args.get("glob") or "").strip()
+        exclude_pat = str(args.get("exclude_glob") or "").strip()
+        ignore_case = bool(args.get("ignore_case", False))
+        ctx_lines = min(5, max(0, int(args.get("context_lines") or 0)))
+        files_only = bool(args.get("files_only", False))
         rg_bin = shutil.which("rg")
         matches: list[str] = []
         truncated = False
         if rg_bin:
-            argv = [rg_bin, "--no-heading", "--line-number", "--color=never",
-                    "--max-columns=240", "--max-columns-preview"]
-            if glob_pat:
-                argv.extend(["--glob", glob_pat])
-            argv.extend(["--", pattern, str(target)])
-            p = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=30)
+            argv = [rg_bin, "--no-heading", "--color=never"]
+            if files_only:
+                argv.append("--files-with-matches")
+            else:
+                argv.extend(["--line-number", "--max-columns=240", "--max-columns-preview"])
+                if ctx_lines:
+                    argv.extend(["-C", str(ctx_lines)])
+            if ignore_case:
+                argv.append("-i")
+            for g in [x.strip() for x in glob_pat.split(",") if x.strip()]:
+                argv.extend(["--glob", g])
+            for eg in [x.strip() for x in exclude_pat.split(",") if x.strip()]:
+                argv.extend(["--glob", eg if eg.startswith("!") else f"!{eg}"])
+            argv.extend(["--", pattern])
+            if target == cwd_res:
+                argv.append(".")
+            else:
+                try:
+                    argv.append(str(target.relative_to(cwd_res)))
+                except ValueError:
+                    argv.append(str(target))
+            p = subprocess.run(argv, cwd=str(cwd_res), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=30)
             if p.returncode not in (0, 1):
                 return f"grep_files: rg failed (exit {p.returncode}): {p.stderr.strip()[:400]}"
+            line_cap = max_res * (2 * ctx_lines + 2) if ctx_lines and not files_only else max_res
             for line in p.stdout.splitlines():
-                if len(matches) >= max_res:
+                if len(matches) >= line_cap:
                     truncated = True
                     break
+                if line.startswith("./"):
+                    line = line[2:]
                 matches.append(line[:260])
         else:
+            flags = re.IGNORECASE if ignore_case else 0
             try:
-                rx = re.compile(pattern)
+                rx = re.compile(pattern, flags)
             except re.error as exc:
                 return f"grep_files: invalid regex ({exc})"
             import fnmatch
+            inc = [x.strip() for x in glob_pat.split(",") if x.strip() and not x.strip().startswith("!")]
+            exc_globs = [x.strip().lstrip("!") for x in glob_pat.split(",") if x.strip().startswith("!")]
+            exc_globs += [x.strip().lstrip("!") for x in exclude_pat.split(",") if x.strip()]
             files = [target] if target.is_file() else [p for p in sorted(target.rglob("*")) if p.is_file()]
             for fp in files:
                 if ".git" in fp.parts:
                     continue
-                if glob_pat and not fnmatch.fnmatch(fp.name, glob_pat):
+                if inc and not any(fnmatch.fnmatch(fp.name, g) for g in inc):
+                    continue
+                if exc_globs and any(fnmatch.fnmatch(fp.name, g) for g in exc_globs):
                     continue
                 try:
                     data = fp.read_bytes()
                     if b"\x00" in data[:4096]:
                         continue
-                    for lno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                        if rx.search(line):
-                            if len(matches) >= max_res:
-                                truncated = True
-                                break
-                            matches.append(f"{fp}:{lno}:{line[:240]}")
+                    try:
+                        disp = str(fp.relative_to(cwd_res))
+                    except ValueError:
+                        disp = str(fp)
+                    flines = data.decode("utf-8", errors="replace").splitlines()
+                    hit_lines = [i for i, line in enumerate(flines) if rx.search(line)]
+                    if not hit_lines:
+                        continue
+                    if files_only:
+                        if len(matches) >= max_res:
+                            truncated = True
+                            break
+                        matches.append(disp)
+                        continue
+                    shown_idx: set[int] = set()
+                    for hi in hit_lines:
+                        if len(matches) >= max_res * (2 * ctx_lines + 2 if ctx_lines else 1):
+                            truncated = True
+                            break
+                        lo, up = max(0, hi - ctx_lines), min(len(flines) - 1, hi + ctx_lines)
+                        for idx in range(lo, up + 1):
+                            if idx in shown_idx:
+                                continue
+                            shown_idx.add(idx)
+                            sep = ":" if idx == hi else "-"
+                            matches.append(f"{disp}{sep}{idx + 1}{sep}{flines[idx][:240]}")
                 except OSError:
                     continue
                 if truncated:

@@ -490,3 +490,45 @@ def test_session_load_replays_large_history_without_stdio_queue_drop(tmp_path):
         srv.close()
 
 
+def test_read_file_large_slice_and_grep_files_filters(tmp_path):
+    big = tmp_path / "big.go"
+    big.write_text("\n".join(f"line_{i:04d} = {i}" for i in range(1, 651)) + "\n", encoding="utf-8")
+    test_f = tmp_path / "big_test.go"
+    test_f.write_text("func TestNeedle() {}\n", encoding="utf-8")
+    prod_f = tmp_path / "prod.go"
+    prod_f.write_text("package p\nfunc FindNeedle() {}\nvar after = 1\n", encoding="utf-8")
+
+    srv = FakeResponses([
+        [
+            call("read_file", 1, path="big.go", start_line=1, end_line=600, description="Read 600 lines"),
+            call("grep_files", 2, pattern="needle", glob="*.go", exclude_glob="*_test.go",
+                 ignore_case=True, context_lines=1, description="Grep prod only"),
+            call("grep_files", 3, pattern="needle", glob="*.go", ignore_case=True,
+                 files_only=True, description="Grep files only"),
+        ],
+        [say("Done")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--tool-output-max-chars", "12000"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "inspect"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert len(outs) == 3
+        # read_file returned all 600 lines (no 250-line clip, no 12KB mid-truncation) with relative path & next hint.
+        assert "[read_file big.go: lines 1-600 of 650] (50 more lines; next start_line=601)" in outs[0]
+        assert "600: line_0600 = 600" in outs[0]
+        # grep_files excluded big_test.go, matched case-insensitively with context, and used relative paths.
+        assert "prod.go:2:func FindNeedle()" in outs[1]
+        assert "var after = 1" in outs[1]
+        assert "big_test.go" not in outs[1]
+        assert str(tmp_path) not in outs[1]
+        # files_only returned both file names.
+        assert "prod.go" in outs[2] and "big_test.go" in outs[2]
+    finally:
+        peer.close()
+        srv.close()
+
+

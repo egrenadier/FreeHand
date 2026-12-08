@@ -52,19 +52,26 @@ CACHE_COMPACTION_NOTE = ("\n## Prompt cache & context management\n\n"
 def _tools_note(cfg: dict[str, Any]) -> str:
     extras: list[str] = []
     if cfg.get("enable_read_tools"):
-        extras.append("`read_file` and `grep_files` for bounded file reads and search")
+        extras.append(
+            "`read_file` (reads up to 1000 lines per call, default 400; prefer reading full files or large ranges "
+            "over `bash cat/sed/nl`) and `grep_files` (supports `glob`, `exclude_glob` like `*_test.go`, "
+            "`ignore_case`, `context_lines`, and `files_only`; prefer over `bash rg/grep`)"
+        )
     if cfg.get("enable_edit_tool"):
-        extras.append("`edit_file` for exact file edits and native diffs")
+        extras.append("`edit_file` for exact file edits and file creation (`old_text=''`)")
     if cfg.get("enable_mcp_tool"):
         extras.append("`mcp_call` for direct JSON MCP calls instead of bash CLI quoting")
     if cfg.get("enable_subagent_tool"):
-        extras.append("`subagent` to fan out independent read/research subtasks in clean contexts")
+        extras.append(
+            "`subagent` to fan out independent multi-package or multi-file investigations in parallel clean contexts"
+        )
     if not extras:
         return ""
     return ("\n## Parallel tools & ergonomics\n\n"
-            "Multiple independent tool calls emitted in one turn execute concurrently in parallel; batch independent "
-            "reads, searches, probes, or subagents in a single turn. Pass `cwd` to `bash` instead of prefixing "
-            "`cd ... &&`. Prefer " + "; ".join(extras) + ".\n")
+            "Multiple independent tool calls emitted in one turn execute concurrently in parallel (up to 8 at once); "
+            "batch 4-8 independent reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 "
+            "calls per turn. Pass `cwd` to `bash` instead of prefixing `cd ... &&`. Prefer "
+            + "; ".join(extras) + ".\n")
 
 
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
