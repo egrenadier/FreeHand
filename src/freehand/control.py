@@ -237,7 +237,7 @@ class Controller:
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
-        self._mcp_locks: dict[str, threading.Lock] = {}
+        self._mcp_sems: dict[str, threading.BoundedSemaphore] = {}
         self._mcp_locks_guard = threading.Lock()
         self._sync_mcp_names()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
@@ -456,7 +456,7 @@ class Controller:
                 output, ok, status = ui.bash_parts(output)
             elif data["name"] == "edit_file":
                 ok = output.startswith(("edit_file: created ", "edit_file: updated "))
-            elif data["name"] in ("read_file", "grep_files", "mcp_call", "subagent"):
+            elif data["name"] in ("read_file", "grep_files", "glob_files", "mcp_call", "subagent"):
                 ok = not output.startswith(f"{data['name']}: ")
             extra: dict[str, Any] = {}
             if data.get("diff"):
@@ -1114,13 +1114,50 @@ class Controller:
         except Exception:  # noqa: BLE001
             self.agent.mcp_server_names = []
 
-    def _mcp_server_lock(self, server: str) -> threading.Lock:
+    def _mcp_server_sem(self, server: str) -> threading.BoundedSemaphore:
         with self._mcp_locks_guard:
-            lock = self._mcp_locks.get(server)
-            if lock is None:
-                lock = threading.Lock()
-                self._mcp_locks[server] = lock
-            return lock
+            sem = self._mcp_sems.get(server)
+            if sem is None:
+                env_n = os.environ.get("FREEHAND_MCP_CONCURRENCY")
+                cap = max(1, min(8, int(env_n))) if env_n and env_n.isdigit() else 3
+                sem = threading.BoundedSemaphore(cap)
+                self._mcp_sems[server] = sem
+            return sem
+
+    @staticmethod
+    def _format_mcp_text(text: str) -> str:
+        s = text.strip()
+        if not s.startswith("{") or not s.endswith("}"):
+            return text
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return text
+        if not isinstance(obj, dict):
+            return text
+        cols = obj.get("columns")
+        rows = obj.get("rows")
+        if not (isinstance(cols, list) and isinstance(rows, list) and cols and all(isinstance(c, str) for c in cols)):
+            return text
+        if not all(isinstance(r, list) for r in rows):
+            return text
+        allowed_extra = {"columns", "rows", "rows_before_limit_at_least", "statistics", "meta"}
+        if set(obj) - allowed_extra:
+            return text
+        out_lines = ["\t".join(cols)]
+        for r in rows:
+            cells = []
+            for v in r:
+                if v is None:
+                    cells.append("NULL")
+                elif isinstance(v, (dict, list)):
+                    cells.append(json.dumps(v, ensure_ascii=False))
+                else:
+                    cells.append(str(v).replace("\t", " ").replace("\n", " "))
+            out_lines.append("\t".join(cells))
+        if obj.get("rows_before_limit_at_least") is not None:
+            out_lines.append(f"[rows={len(rows)}, total_before_limit={obj['rows_before_limit_at_least']}]")
+        return "\n".join(out_lines)
 
     def _call_mcp(self, server: str, tool: str, arguments: dict[str, Any]) -> str:
         from freehand import acp_mcp, mcp
@@ -1132,8 +1169,8 @@ class Controller:
         if not spec or spec.get("_acp_removed"):
             avail = ", ".join(n for n, s in known.items() if not s.get("_acp_removed")) or "none"
             return f"mcp_call: unknown MCP server {server!r} (available: {avail})"
-        lock = self._mcp_server_lock(server)
-        while not lock.acquire(timeout=0.05):
+        sem = self._mcp_server_sem(server)
+        while not sem.acquire(timeout=0.05):
             self.agent._check_cancel()
         try:
             with mcp.open_client(server, spec, timeout=120.0) as client:
@@ -1146,11 +1183,13 @@ class Controller:
                     return "\n".join(lines)
                 res = client.call(tool, arguments)
                 text = mcp.result_text(res)
-                return f"mcp_call: error from {server}/{tool}: {text}" if res.get("isError") else text
+                if res.get("isError"):
+                    return f"mcp_call: error from {server}/{tool}: {text}"
+                return self._format_mcp_text(text)
         except mcp.McpError as exc:
             return f"mcp_call: {server}/{tool}: {exc}"
         finally:
-            lock.release()
+            sem.release()
 
     @staticmethod
     def _last_assistant_text(items: list[dict[str, Any]]) -> str:
@@ -1169,7 +1208,7 @@ class Controller:
         return ""
 
     def _run_subagent(self, task: str, model: str | None, max_turns: int, read_only: bool,
-                      stop_ev: threading.Event) -> str:
+                      stop_ev: threading.Event, *, effort: str | None = None) -> str:
         parent_cfg = self.agent.cfg
         target_model = model or str(parent_cfg.get("model") or "")
         overrides: dict[str, Any] = {
@@ -1178,7 +1217,7 @@ class Controller:
             "api_key_env": parent_cfg.get("api_key_env"),
             "auth": parent_cfg.get("auth"),
             "model": target_model,
-            "reasoning_effort": parent_cfg.get("reasoning_effort"),
+            "reasoning_effort": effort or parent_cfg.get("reasoning_effort"),
             "max_turns": max_turns,
             "wrap_up_on_max_turns": True,
             "enable_read_tools": bool(parent_cfg.get("enable_read_tools")),

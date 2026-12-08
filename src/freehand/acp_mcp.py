@@ -152,10 +152,9 @@ class Remote:
         return self.request("call", tool=tool, arguments=arguments)
 
 
-class Slot:
+class _Worker:
     def __init__(self, name: str, spec: dict[str, Any]):
         self.name, self.spec = name, spec
-        self.lock = threading.Lock()
         self.guard = threading.RLock()
         self.proc: subprocess.Popen | None = None
         self.active = False
@@ -173,9 +172,6 @@ class Slot:
                 proc.stdout.close()
 
     def request(self, msg: dict[str, Any], allowed: Callable[[], bool]) -> Any:
-        # Do not execute queued tool calls after their CLI process has timed out or its turn was cancelled.
-        if not self.lock.acquire(blocking=False):
-            raise mcp.McpError("This session MCP server is busy.")
         try:
             with self.guard:
                 if not allowed():
@@ -213,7 +209,58 @@ class Slot:
             raise
         finally:
             self.active = False
-            self.lock.release()
+
+
+class Slot:
+    def __init__(self, name: str, spec: dict[str, Any], max_workers: int | None = None):
+        self.name, self.spec = name, spec
+        env_n = os.environ.get("FREEHAND_MCP_CONCURRENCY")
+        raw_n = max_workers if max_workers is not None else (int(env_n) if env_n and env_n.isdigit() else 3)
+        self.max_workers = max(1, min(8, raw_n))
+        self._sem = threading.BoundedSemaphore(self.max_workers)
+        self._pool_lock = threading.Lock()
+        self._workers: list[_Worker] = []
+        self._idle: list[_Worker] = []
+
+    @property
+    def proc(self) -> subprocess.Popen | None:
+        with self._pool_lock:
+            for w in self._workers:
+                if w.proc is not None:
+                    return w.proc
+        return None
+
+    @property
+    def active(self) -> bool:
+        with self._pool_lock:
+            return any(w.active for w in self._workers)
+
+    def stop(self) -> None:
+        with self._pool_lock:
+            workers = list(self._workers)
+        for w in workers:
+            w.stop()
+
+    def request(self, msg: dict[str, Any], allowed: Callable[[], bool]) -> Any:
+        while not self._sem.acquire(timeout=0.05):
+            if not allowed():
+                raise mcp.McpError("Session MCP request cancelled.")
+        worker: _Worker | None = None
+        try:
+            if not allowed():
+                raise mcp.McpError("Session MCP request cancelled.")
+            with self._pool_lock:
+                if self._idle:
+                    worker = self._idle.pop()
+                else:
+                    worker = _Worker(self.name, self.spec)
+                    self._workers.append(worker)
+            return worker.request(msg, allowed)
+        finally:
+            if worker is not None:
+                with self._pool_lock:
+                    self._idle.append(worker)
+            self._sem.release()
 
 
 class Broker:

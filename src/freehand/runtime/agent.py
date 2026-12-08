@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+import difflib
 import errno
 import getpass
 import hashlib
@@ -355,21 +356,21 @@ def edit_tool_spec() -> dict[str, Any]:
         "type": "function",
         "name": "edit_file",
         "description": (
-            "Edit a text file by replacing an exact substring, or create/overwrite a file when old_text is empty. "
-            "Prefer edit_file over bash heredocs for clean source edits and diffs."
+            "Edit a text file by replacing an exact substring, or create/overwrite a file when old_text is omitted "
+            "or empty. Prefer edit_file over bash heredocs for clean source edits, new files, and native diffs."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
                 "old_text": {"type": "string",
-                             "description": "Exact existing text to replace; empty string writes a new file"},
-                "new_text": {"type": "string", "description": "Replacement text"},
+                             "description": "Exact existing text to replace; omit or pass '' to write a new file"},
+                "new_text": {"type": "string", "description": "Replacement or new file content"},
                 "replace_all": {"type": "boolean",
                                 "description": "Replace every occurrence of old_text (default false)"},
                 "description": {"type": "string", "description": "Concise description of the edit"},
             },
-            "required": ["path", "old_text", "new_text", "description"],
+            "required": ["path", "new_text", "description"],
             "additionalProperties": False,
         },
     }
@@ -425,6 +426,30 @@ def grep_tool_spec() -> dict[str, Any]:
     }
 
 
+def glob_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "glob_files",
+        "description": (
+            "List files matching a glob pattern (e.g. '*.go', '**/*.py') with optional line counts. "
+            "Skips .git/node_modules/__pycache__. Prefer glob_files over bash ls/find/wc."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory to scan (default workdir)"},
+                "pattern": {"type": "string", "description": "Filename/path glob filter (default '*')"},
+                "exclude_glob": {"type": "string", "description": "Optional exclude glob, e.g. '*_test.go'"},
+                "with_lines": {"type": "boolean", "description": "Include line counts per file (default true)"},
+                "max_results": {"type": "integer", "description": "Max files to return (1-500, default 100)"},
+                "description": {"type": "string", "description": "Concise description of the listing"},
+            },
+            "required": ["description"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def mcp_tool_spec(servers: list[str]) -> dict[str, Any]:
     listed = ", ".join(servers) if servers else "configured servers"
     return {
@@ -453,14 +478,18 @@ def subagent_tool_spec() -> dict[str, Any]:
         "type": "function",
         "name": "subagent",
         "description": (
-            "Spawn a focused child Freehand agent in a clean context window to research or analyze an independent "
-            "subtask and return a concise summary. Call multiple subagents in one turn to run them in parallel."
+            "Spawn a focused child Freehand agent in a clean context window to research, verify, or audit an "
+            "independent subtask and return a concise summary. Call multiple subagents in one turn to run in "
+            "parallel; pass model or reasoning_effort for an independent thinking/verifier pass."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "task": {"type": "string", "description": "Self-contained prompt and expected output for the child"},
-                "model": {"type": "string", "description": "Optional model slug override (defaults to current model)"},
+                "model": {"type": "string",
+                          "description": "Optional model override (e.g. a thinking model for diff/math verification)"},
+                "reasoning_effort": {"type": "string",
+                                     "description": "Optional effort override (low, medium, high)"},
                 "max_turns": {"type": "integer", "description": "Max turns for child (1-50, default 25)"},
                 "read_only": {"type": "boolean", "description": "Disable edit_file in child (default true)"},
                 "description": {"type": "string", "description": "Short label for the subagent task"},
@@ -518,9 +547,10 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 REQUIRED_ARGS = {
     "bash": ("command",),
-    "edit_file": ("path", "old_text", "new_text"),
+    "edit_file": ("path", "new_text"),
     "read_file": ("path",),
     "grep_files": ("pattern",),
+    "glob_files": (),
     "mcp_call": ("server", "tool"),
     "subagent": ("task",),
 }
@@ -918,7 +948,7 @@ class Agent:
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.mcp_caller: Callable[[str, str, dict[str, Any]], str] | None = None
         self.mcp_server_names: list[str] = []
-        self.subagent_runner: Callable[[str, str | None, int, bool, threading.Event], str] | None = None
+        self.subagent_runner: Callable[..., str] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -933,6 +963,7 @@ class Agent:
         if self.cfg.get("enable_read_tools"):
             specs.append(read_tool_spec())
             specs.append(grep_tool_spec())
+            specs.append(glob_tool_spec())
         if self.cfg.get("enable_edit_tool"):
             specs.append(edit_tool_spec())
         if self.cfg.get("enable_mcp_tool") and self.mcp_caller is not None and self.mcp_server_names:
@@ -1847,10 +1878,11 @@ class Agent:
             after = new_text
         else:
             if not existed or before is None:
-                return f"edit_file: {target} does not exist; pass old_text='' to create it", None
+                return f"edit_file: {target} does not exist; omit old_text or pass '' to create it", None
             count = before.count(old_text)
             if count == 0:
-                return f"edit_file: old_text not found in {target}; nothing was changed", None
+                hint = self._closest_match_hint(before, old_text)
+                return f"edit_file: old_text not found in {target}; nothing was changed{hint}", None
             if count > 1 and not replace_all:
                 return (f"edit_file: old_text matched {count} times in {target}; "
                         "add context or set replace_all=true"), None
@@ -1865,6 +1897,34 @@ class Agent:
             self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
         action = "created" if not existed else "updated"
         return f"edit_file: {action} {target} ({len(after)} chars)", diff
+
+    @staticmethod
+    def _closest_match_hint(before: str, old_text: str) -> str:
+        blines = before.splitlines()
+        olines = old_text.splitlines()
+        if not blines or not olines or len(blines) > 6000:
+            return ""
+        needle = "\n".join(l.strip() for l in olines[:25])
+        if not needle:
+            return ""
+        win = min(len(olines), 25)
+        first_strip = olines[0].strip()
+        best_ratio, best_idx = 0.0, -1
+        candidates = [i for i, line in enumerate(blines) if first_strip and first_strip in line]
+        if not candidates:
+            step = max(1, len(blines) // 300)
+            candidates = list(range(0, max(1, len(blines) - win + 1), step))
+        for i in candidates[:120]:
+            chunk = "\n".join(l.strip() for l in blines[i:i + win])
+            r = difflib.SequenceMatcher(None, needle, chunk).ratio()
+            if r > best_ratio:
+                best_ratio, best_idx = r, i
+        if best_ratio < 0.45 or best_idx < 0:
+            return ""
+        lo = max(0, best_idx - 1)
+        hi = min(len(blines), best_idx + win + 1)
+        snippet = "\n".join(f"{n}: {blines[n - 1][:240]}" for n in range(lo + 1, hi + 1))
+        return f"\nClosest match (lines {lo + 1}-{hi}, similarity {best_ratio:.0%}):\n{snippet}"
 
     def tool_read_file(self, args: dict[str, Any], k: int) -> str:
         raw_path = str(args.get("path") or "").strip()
@@ -2016,7 +2076,75 @@ class Agent:
         if not matches:
             return f"[grep_files: 0 matches for {pattern!r} in {target}]"
         tail = f"\n[capped at {max_res} matches; narrow path/pattern/glob for more]" if truncated else ""
-        return "\n".join(matches) + tail
+        out = "\n".join(matches) + tail
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        if len(out) > limit:
+            outfile = self.out_path(k)
+            outfile.write_text(out, encoding="utf-8")
+            return truncate_middle(out, limit, str(outfile))
+        return out
+
+    def tool_glob_files(self, args: dict[str, Any], k: int) -> str:
+        import fnmatch
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        cwd_res = cwd.resolve()
+        raw_path = str(args.get("path") or ".").strip()
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.exists():
+            return f"glob_files: {target} does not exist"
+        pat = str(args.get("pattern") or "*").strip() or "*"
+        exclude_pat = str(args.get("exclude_glob") or "").strip()
+        exc_globs = [x.strip().lstrip("!") for x in exclude_pat.split(",") if x.strip()]
+        with_lines = bool(args.get("with_lines", True))
+        max_res = min(500, max(1, int(args.get("max_results") or 100)))
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", "dist", "build"}
+        found: list[tuple[str, int | None]] = []
+        truncated = False
+        if target.is_file():
+            iter_files = [target]
+        else:
+            iter_files = []
+            for root_s, dirs, files in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                for fn in sorted(files):
+                    iter_files.append(Path(root_s) / fn)
+        for fp in iter_files:
+            try:
+                rel_t = str(fp.relative_to(target))
+            except ValueError:
+                rel_t = fp.name
+            if not (fnmatch.fnmatch(fp.name, pat) or fnmatch.fnmatch(rel_t, pat)):
+                continue
+            if exc_globs and any(fnmatch.fnmatch(fp.name, g) or fnmatch.fnmatch(rel_t, g) for g in exc_globs):
+                continue
+            if len(found) >= max_res:
+                truncated = True
+                break
+            try:
+                disp = str(fp.relative_to(cwd_res))
+            except ValueError:
+                disp = str(fp)
+            lcount: int | None = None
+            if with_lines:
+                try:
+                    data = fp.read_bytes()
+                    if b"\x00" not in data[:4096]:
+                        lcount = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+                except OSError:
+                    lcount = None
+            found.append((disp, lcount))
+        with self._state_lock:
+            self.journal("tool_result", tool="glob_files", pattern=pat[:120], files=len(found))
+        if not found:
+            return f"[glob_files: 0 files matching {pat!r} in {target}]"
+        lines = [f"{p} ({n} lines)" if n is not None else p for p, n in found]
+        tail = f"\n[capped at {max_res} files; narrow path/pattern for more]" if truncated else ""
+        out = "\n".join(lines) + tail
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        return truncate_middle(out, limit, None)
 
     def tool_mcp_call(self, args: dict[str, Any], k: int) -> str:
         if self.mcp_caller is None:
@@ -2043,6 +2171,7 @@ class Agent:
         if not task:
             return "subagent: task must be non-empty"
         model = str(args.get("model") or "").strip() or None
+        effort = str(args.get("reasoning_effort") or "").strip() or None
         max_turns = min(50, max(1, int(args.get("max_turns") or 25)))
         read_only = bool(args.get("read_only", True))
         stop_ev = threading.Event()
@@ -2051,7 +2180,10 @@ class Agent:
                 raise Cancelled()
             self._child_cancels.append(stop_ev.set)
         try:
-            out = self.subagent_runner(task, model, max_turns, read_only, stop_ev)
+            try:
+                out = self.subagent_runner(task, model, max_turns, read_only, stop_ev, effort=effort)
+            except TypeError:
+                out = self.subagent_runner(task, model, max_turns, read_only, stop_ev)
         finally:
             with self._cancel_lock:
                 try:
@@ -2373,6 +2505,8 @@ class Agent:
                         return self.tool_read_file(args, k), None
                     if name == "grep_files" and self.cfg.get("enable_read_tools"):
                         return self.tool_grep_files(args, k), None
+                    if name == "glob_files" and self.cfg.get("enable_read_tools"):
+                        return self.tool_glob_files(args, k), None
                     if name == "mcp_call" and self.cfg.get("enable_mcp_tool"):
                         return self.tool_mcp_call(args, k), None
                     if name == "subagent" and self.cfg.get("enable_subagent_tool"):

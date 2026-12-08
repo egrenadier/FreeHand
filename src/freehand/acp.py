@@ -242,7 +242,7 @@ class Conversation:
         self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
 
     def _needs_permission(self, tool_name: str) -> bool:
-        if tool_name in ("read_file", "grep_files"):
+        if tool_name in ("read_file", "grep_files", "glob_files"):
             return False
         if self.mode == "full-access" or tool_name in self.allowed_tools:
             return False
@@ -256,6 +256,7 @@ class Conversation:
             "edit_file": "edit",
             "read_file": "read",
             "grep_files": "search",
+            "glob_files": "search",
             "mcp_call": "fetch",
             "subagent": "think",
         }.get(name, "other")
@@ -319,8 +320,8 @@ class Conversation:
         name = event.get("name", "tool")
         kind = self._tool_kind(name)
         extra: dict[str, Any] = {}
-        if name in ("edit_file", "read_file", "grep_files"):
-            raw_p = str(args.get("path") or ("." if name == "grep_files" else "")).strip()
+        if name in ("edit_file", "read_file", "grep_files", "glob_files"):
+            raw_p = str(args.get("path") or ("." if name in ("grep_files", "glob_files") else "")).strip()
             if raw_p:
                 raw = Path(raw_p)
                 if not raw.is_absolute():

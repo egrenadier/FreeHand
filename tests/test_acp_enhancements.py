@@ -532,3 +532,95 @@ def test_read_file_large_slice_and_grep_files_filters(tmp_path):
         srv.close()
 
 
+def test_v3_grep_cap_edit_hints_glob_files_and_prompt(tmp_path):
+    (tmp_path / "keep.go").write_text("package k\nfunc HelloWorld() int {\n\treturn 42\n}\n", encoding="utf-8")
+    (tmp_path / "keep_test.go").write_text("package k\nfunc TestX() {}\n", encoding="utf-8")
+    (tmp_path / "noisy.txt").write_text("\n".join(f"MATCH_{i:04d} " + "x" * 180 for i in range(80)) + "\n",
+                                         encoding="utf-8")
+    srv = FakeResponses([
+        [
+            call("grep_files", 1, pattern="MATCH_", path="noisy.txt", max_results=100, description="Big grep"),
+            call("glob_files", 2, pattern="*.go", exclude_glob="*_test.go", description="List prod go"),
+            call("edit_file", 3, path="created.txt", new_text="brand new\n", description="Create without old_text"),
+            call("edit_file", 4, path="keep.go", old_text="func HelloWorld() int {\n\treturn 99\n}",
+                 new_text="func HelloWorld() int {\n\treturn 7\n}", description="Mismatched edit"),
+        ],
+        [say("Checked all")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--tool-output-max-chars", "1500", "--acp-mode", "auto-accept-edits"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        prompt_txt = (session.sessions_dir() / sid / "prompt.md").read_text(encoding="utf-8")
+        assert "Tools: bash, read_file, grep_files, glob_files, edit_file." in prompt_txt
+        assert "Tool: bash." not in prompt_txt
+        assert "Verification discipline" in prompt_txt
+
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert len(outs) == 4
+        # 1. grep_files capped well below raw 15KB dump and spilled to disk.
+        assert len(outs[0]) < 2200 and "full output" in outs[0]
+        # 2. glob_files listed keep.go with line count and excluded keep_test.go.
+        assert "keep.go (4 lines)" in outs[1] and "keep_test.go" not in outs[1]
+        # 3. edit_file created new file when old_text was omitted.
+        assert "edit_file: created" in outs[2] and (tmp_path / "created.txt").read_text() == "brand new\n"
+        # 4. edit_file mismatch returned Closest match snippet.
+        assert "Closest match (lines" in outs[3] and "return 42" in outs[3]
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_v3_mcp_3slot_true_parallel_and_tsv_formatting(tmp_path):
+    slow_srv = tmp_path / "slow_mcp.py"
+    slow_srv.write_text('''import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    if m == "initialize":
+        res = {"protocolVersion": "2025-03-26", "capabilities": {}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "sql", "inputSchema": {"type": "object"}}]}
+    else:
+        time.sleep(0.28)
+        tag = msg["params"]["arguments"].get("tag", "")
+        payload = json.dumps({"columns": ["tag", "val"], "rows": [[tag, 1], [tag, None]]})
+        res = {"content": [{"type": "text", "text": payload}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+''', encoding="utf-8")
+    srv = FakeResponses([
+        [
+            call("mcp_call", 1, server="db", tool="sql", arguments={"tag": "Q1"}, description="Q1"),
+            call("mcp_call", 2, server="db", tool="sql", arguments={"tag": "Q2"}, description="Q2"),
+            call("mcp_call", 3, server="db", tool="sql", arguments={"tag": "Q3"}, description="Q3"),
+        ],
+        [say("Done")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--mcp-tool"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {
+            "cwd": str(tmp_path),
+            "mcpServers": [{"name": "db", "command": sys.executable, "args": [str(slow_srv)], "env": []}],
+        })["sessionId"]
+        t0 = time.monotonic()
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "3x sql"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        elapsed = time.monotonic() - t0
+        # Three 0.28s queries running concurrently on 3 workers beat 3 * 0.28 = 0.84s serial time.
+        assert elapsed < 0.82, f"expected 3-way parallel MCP calls, took {elapsed:.2f}s"
+        outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert len(outs) == 3
+        for idx, tag in enumerate(("Q1", "Q2", "Q3")):
+            assert outs[idx] == f"tag\tval\n{tag}\t1\n{tag}\tNULL"
+    finally:
+        peer.close()
+        srv.close()
+
+

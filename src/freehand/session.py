@@ -49,29 +49,52 @@ CACHE_COMPACTION_NOTE = ("\n## Prompt cache & context management\n\n"
                          "harness status line flags high context.\n")
 
 
+def _enabled_tool_names(cfg: dict[str, Any]) -> list[str]:
+    names = ["bash"]
+    if cfg.get("enable_read_tools"):
+        names.extend(["read_file", "grep_files", "glob_files"])
+    if cfg.get("enable_edit_tool"):
+        names.append("edit_file")
+    if cfg.get("enable_mcp_tool"):
+        names.append("mcp_call")
+    if cfg.get("enable_subagent_tool"):
+        names.append("subagent")
+    return names
+
+
 def _tools_note(cfg: dict[str, Any]) -> str:
     extras: list[str] = []
     if cfg.get("enable_read_tools"):
         extras.append(
-            "`read_file` (reads up to 1000 lines per call, default 400; prefer reading full files or large ranges "
-            "over `bash cat/sed/nl`) and `grep_files` (supports `glob`, `exclude_glob` like `*_test.go`, "
-            "`ignore_case`, `context_lines`, and `files_only`; prefer over `bash rg/grep`)"
+            "`read_file` (up to 1000 lines/call, default 400; use instead of `bash cat/sed/nl`), "
+            "`grep_files` (`glob`, `exclude_glob` like `*_test.go`, `ignore_case`, `context_lines`, `files_only`; "
+            "use instead of `bash rg/grep`), and `glob_files` (fast file listing with line counts; use instead of "
+            "`bash ls/find/wc`)"
         )
     if cfg.get("enable_edit_tool"):
-        extras.append("`edit_file` for exact file edits and file creation (`old_text=''`)")
+        extras.append("`edit_file` for exact edits and new files (omit `old_text` or pass `''` to create)")
     if cfg.get("enable_mcp_tool"):
-        extras.append("`mcp_call` for direct JSON MCP calls instead of bash CLI quoting")
+        extras.append("`mcp_call` for direct JSON MCP calls (up to 3 concurrent calls per server)")
     if cfg.get("enable_subagent_tool"):
         extras.append(
-            "`subagent` to fan out independent multi-package or multi-file investigations in parallel clean contexts"
+            "`subagent` to fan out independent multi-package research or run an independent read-only verification "
+            "pass (optionally with `model` or `reasoning_effort` override)"
         )
     if not extras:
         return ""
-    return ("\n## Parallel tools & ergonomics\n\n"
-            "Multiple independent tool calls emitted in one turn execute concurrently in parallel (up to 8 at once); "
-            "batch 4-8 independent reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 "
-            "calls per turn. Pass `cwd` to `bash` instead of prefixing `cd ... &&`. Prefer "
-            + "; ".join(extras) + ".\n")
+    return (
+        "\n## Parallel tools & ergonomics\n\n"
+        "Multiple independent tool calls in one turn run concurrently (up to 8 at once); batch 4-8 independent "
+        "reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 per turn. Pass `cwd` to "
+        "`bash` instead of prefixing `cd ... &&`. Prefer " + "; ".join(extras) + ".\n"
+        "\n## Verification discipline\n\n"
+        "- Never claim or patch a bug in existing code until you reproduce it on unmodified source and rule out "
+        "bugs in your own test or probe first.\n"
+        "- Preserve existing metric, counter, and API semantics unless explicitly asked to change them; include "
+        "untracked new files when running diff-based linters (e.g. `git add -N` or explicit file paths).\n"
+        "- On production or system root-cause investigations, inspect deployed config/env wiring and check a clean "
+        "control slice alongside your primary breakdown.\n"
+    )
 
 
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
@@ -656,6 +679,9 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     prompt = PROMPT.read_text(encoding="utf-8")
+    enabled_tools = _enabled_tool_names(config)
+    if len(enabled_tools) > 1:
+        prompt = prompt.replace("Tool: bash.", "Tools: " + ", ".join(enabled_tools) + ".", 1)
     prompt += DISPLAY_NOTE if web else ""
     prompt += _tools_note(config)
     prompt += CACHE_COMPACTION_NOTE if config.get("cache_aware_compaction") else ""
