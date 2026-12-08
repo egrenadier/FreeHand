@@ -459,3 +459,34 @@ def test_subagent_max_turns_synthesizes_final_summary(tmp_path):
         srv.close()
 
 
+def test_session_load_replays_large_history_without_stdio_queue_drop(tmp_path):
+    srv = FakeResponses([[say("ok")]])
+    configure(srv)
+    peer = Peer()
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        sdir = session.sessions_dir() / sid
+        # Seed >300 journal turns (>600 replay updates, far above the old 128-item Stdio.queue cap).
+        jpath = sdir / "log" / "journal.jsonl"
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for i in range(320):
+            lines.append(json.dumps({"ts": float(i), "turn": i, "kind": "user", "text": f"user turn {i}"}))
+            lines.append(json.dumps({"ts": float(i) + 0.5, "turn": i, "kind": "assistant", "text": f"reply {i}"}))
+        jpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        peer.close()
+
+        peer2 = Peer()
+        try:
+            peer2.initialize()
+            loaded = peer2.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+            assert "configOptions" in loaded
+            replayed = updates(peer2, "agent_message_chunk")
+            assert len(replayed) >= 320
+        finally:
+            peer2.close()
+    finally:
+        srv.close()
+
+

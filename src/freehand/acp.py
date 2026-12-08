@@ -683,8 +683,8 @@ class Server:
 
 class Stdio:
     """Bounded output, so a client that stops reading cannot block cancellation or exhaust memory."""
-    def __init__(self):
-        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
+    def __init__(self, maxsize: int = 4096):
+        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=maxsize)
         self.stopped = threading.Event()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.write, name="freehand-acp-stdout", daemon=True)
@@ -693,10 +693,16 @@ class Stdio:
     def send(self, msg: dict[str, Any]) -> None:
         if self.stopped.is_set():
             return
-        try:
-            self.queue.put_nowait((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
-        except queue.Full:
-            self.stopped.set()
+        payload = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        deadline = time.monotonic() + 5
+        while not self.stopped.is_set():
+            try:
+                self.queue.put(payload, timeout=0.1)
+                return
+            except queue.Full:
+                if time.monotonic() > deadline:
+                    self.stopped.set()
+                    return
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
