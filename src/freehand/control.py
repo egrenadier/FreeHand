@@ -200,6 +200,8 @@ class Controller:
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
+        self.agent.mcp_caller = self._call_mcp
+        self.agent.subagent_runner = self._run_subagent
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
@@ -235,6 +237,7 @@ class Controller:
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
+        self._sync_mcp_names()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -438,7 +441,9 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            cid = data.get("call_id")
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       **({"call_id": cid} if cid else {})})
             if data["name"] == "bash":
                 self.follow_output()
         elif kind == "tool_end":
@@ -449,15 +454,23 @@ class Controller:
                 output, ok, status = ui.bash_parts(output)
             elif data["name"] == "edit_file":
                 ok = output.startswith(("edit_file: created ", "edit_file: updated "))
-            extra = {"diff": data["diff"]} if data.get("diff") else {}
+            elif data["name"] in ("read_file", "grep_files", "mcp_call", "subagent"):
+                ok = not output.startswith(f"{data['name']}: ")
+            extra: dict[str, Any] = {}
+            if data.get("diff"):
+                extra["diff"] = data["diff"]
+            if data.get("call_id"):
+                extra["call_id"] = data["call_id"]
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status,
                        **extra})
         elif kind == "usage":
             self.emit({"type": "usage", **data})
         elif kind == "compaction_start":
-            self.emit({"type": kind})
+            self.emit({"type": kind, "tokens_before": data.get("tokens_before"), "reason": data.get("reason")})
         elif kind in ("compaction", "compaction_failed"):
-            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+            self.emit({"type": "compaction", "kind": kind, "note": ui.compaction_note(data),
+                       "tokens_before": data.get("tokens_before"),
+                       "estimated_tokens_after": data.get("estimated_tokens_after"), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -1091,6 +1104,100 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
+    def _sync_mcp_names(self) -> None:
+        from freehand import acp_mcp
+        try:
+            known = acp_mcp.servers(session.load_settings(), self.dir)
+            self.agent.mcp_server_names = [n for n, s in known.items() if not s.get("_acp_removed")]
+        except Exception:  # noqa: BLE001
+            self.agent.mcp_server_names = []
+
+    def _call_mcp(self, server: str, tool: str, arguments: dict[str, Any]) -> str:
+        from freehand import acp_mcp, mcp
+        try:
+            known = acp_mcp.servers(session.load_settings(), self.dir)
+        except mcp.McpError as exc:
+            return f"mcp_call: {exc}"
+        spec = known.get(server)
+        if not spec or spec.get("_acp_removed"):
+            avail = ", ".join(n for n, s in known.items() if not s.get("_acp_removed")) or "none"
+            return f"mcp_call: unknown MCP server {server!r} (available: {avail})"
+        try:
+            with mcp.open_client(server, spec, timeout=120.0) as client:
+                if tool == "__list__":
+                    tools = client.tools()
+                    if not tools:
+                        return f"{server}: no tools"
+                    lines = [f"- {t['name']}: {str(t.get('description') or '').strip().splitlines()[0][:140]}"
+                             if str(t.get("description") or "").strip() else f"- {t['name']}" for t in tools]
+                    return "\n".join(lines)
+                res = client.call(tool, arguments)
+                text = mcp.result_text(res)
+                return f"mcp_call: error from {server}/{tool}: {text}" if res.get("isError") else text
+        except mcp.McpError as exc:
+            return f"mcp_call: {server}/{tool}: {exc}"
+
+    def _run_subagent(self, task: str, model: str | None, max_turns: int, read_only: bool,
+                      stop_ev: threading.Event) -> str:
+        parent_cfg = self.agent.cfg
+        target_model = model or str(parent_cfg.get("model") or "")
+        overrides: dict[str, Any] = {
+            "provider": parent_cfg.get("provider"),
+            "api_base": parent_cfg.get("api_base"),
+            "api_key_env": parent_cfg.get("api_key_env"),
+            "auth": parent_cfg.get("auth"),
+            "model": target_model,
+            "reasoning_effort": parent_cfg.get("reasoning_effort"),
+            "max_turns": max_turns,
+            "enable_read_tools": bool(parent_cfg.get("enable_read_tools")),
+            "enable_edit_tool": False if read_only else bool(parent_cfg.get("enable_edit_tool")),
+            "enable_mcp_tool": bool(parent_cfg.get("enable_mcp_tool")),
+            "enable_subagent_tool": False,
+            "inline_status_line": bool(parent_cfg.get("inline_status_line")),
+            "tool_output_max_chars": parent_cfg.get("tool_output_max_chars"),
+            "bash_deny_patterns": list(parent_cfg.get("bash_deny_patterns") or []),
+            "project_instructions": bool(parent_cfg.get("project_instructions")),
+            "model_pricing": dict(parent_cfg.get("model_pricing") or {}),
+            "cache_aware_compaction": bool(parent_cfg.get("cache_aware_compaction")),
+        }
+        route = session.service_route(target_model, parent_cfg)
+        if route:
+            overrides.update(route)
+        child_dir = session.create(self.cwd, interactive=False,
+                                   overrides={k: v for k, v in overrides.items() if v is not None})
+        ro_note = ("[Subagent constraint: read-only investigation; do not modify files or run state-mutating "
+                   "commands.]\n\n") if read_only else ""
+        (child_dir / "task.md").write_text(
+            session.context_block(self.cwd, project=bool(parent_cfg.get("project_instructions")))
+            + ro_note + task + "\n",
+            encoding="utf-8",
+        )
+        child = Agent(child_dir)
+        child.log_to_stderr = False
+        child.mcp_caller = self._call_mcp
+        child.mcp_server_names = list(self.agent.mcp_server_names)
+        done = threading.Event()
+
+        def watch_stop() -> None:
+            while not done.is_set():
+                if stop_ev.wait(0.05):
+                    child.cancel()
+                    return
+
+        watcher = threading.Thread(target=watch_stop, name="freehand-subagent-cancel", daemon=True)
+        watcher.start()
+        try:
+            child.run()
+        finally:
+            done.set()
+            watcher.join(1)
+        m = child.meta
+        summary = str(m.get("finish_summary") or "(no summary)")
+        cost = f" cost=${m.get('cost_usd', 0):.4f}" if m.get("cost_known") else ""
+        header = (f"[subagent model={child.cfg.get('model')} status={m.get('status')} "
+                  f"turns={m.get('turn', 0)} tools={m.get('tool_calls', 0)}{cost}]")
+        return f"{header}\n{summary}"
+
     def configure(self, key: str, value: Any, *, persist_global: bool = True) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
@@ -1119,14 +1226,18 @@ class Controller:
         changes: dict[str, Any] = {key: value}
         if key == "model":
             gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(value, gw) if gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
-                    self.agent.switch_api(value, **route)
-                except ValueError as exc:
-                    raise ControlError(str(exc)) from None
+            route = session.gateway_route(value, gw) if gw else session.service_route(value, self.agent.cfg)
+            target_model = route["model"] if route and "model" in route else value
+            if route:
+                route_settings = {k: v for k, v in route.items() if k not in ("provider", "model")}
+                if route["provider"] != self.agent.provider.name:
+                    try:                                 # e.g. GPT -> Claude through one gateway: another transcript
+                        self.agent.switch_api(target_model, route["provider"], **route_settings)
+                    except ValueError as exc:
+                        raise ControlError(str(exc)) from None
                 changes.update(route)
-            changes.update(session.model_changes(self.agent.cfg, value))
+            changes["model"] = target_model
+            changes.update(session.model_changes({**self.agent.cfg, **changes}, target_model))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)

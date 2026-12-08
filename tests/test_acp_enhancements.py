@@ -219,7 +219,8 @@ def test_worktree_trust_inheritance_and_trusted_roots(tmp_path, monkeypatch):
     (main_repo / "AGENTS.md").write_text("Follow repo rules.\n", encoding="utf-8")
     subprocess.run(["git", "add", "AGENTS.md"], cwd=main_repo, check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=main_repo, check=True, capture_output=True)
-    subprocess.run(["git", "worktree", "add", "-b", "feat", str(wt_dir)], cwd=main_repo, check=True, capture_output=True)
+    subprocess.run(["git", "worktree", "add", "-b", "feat", str(wt_dir)],
+                   cwd=main_repo, check=True, capture_output=True)
 
     # Before trusting main_repo, worktree is untrusted.
     assert session.trust(wt_dir) is None
@@ -264,3 +265,129 @@ def test_cache_aware_compaction_hint_and_openuncensored_pricing(tmp_path):
 
     ag.meta["last_context_tokens"] = 600_000
     assert "compact transcript.json now" in ag.status_line()
+
+
+def test_parallel_tools_inline_status_and_bash_cwd(tmp_path):
+    sub = tmp_path / "subdir"
+    sub.mkdir()
+    srv = FakeResponses([
+        [
+            call("bash", 1, command="sleep 0.35; printf A", description="Sleep A"),
+            call("bash", 2, command="sleep 0.35; pwd", cwd="subdir", description="Sleep B in subdir"),
+        ],
+        [say("Both done")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--inline-status", "--tool-output-max-chars", "12000"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        t0 = time.monotonic()
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "run two"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        elapsed = time.monotonic() - t0
+        # Two 0.35s sleeps running concurrently finish well under 0.70s (plus small test overhead).
+        assert elapsed < 0.68, f"expected parallel execution, took {elapsed:.2f}s"
+
+        starts = updates(peer, "tool_call")
+        assert len(starts) == 2 and starts[0]["toolCallId"] != starts[1]["toolCallId"]
+        ends = [u for u in updates(peer, "tool_call_update") if u["status"] == "completed"]
+        assert {u["toolCallId"] for u in ends} == {u["toolCallId"] for u in starts}
+
+        # Verify bash cwd worked and status_line was folded into the last tool output (no extra user message).
+        req2_in = srv.requests[1]["input"]
+        tool_outs = [i["output"] for i in req2_in if i.get("type") == "function_call_output"]
+        assert len(tool_outs) == 2
+        assert str(sub.resolve()) in tool_outs[1]
+        assert "[harness] turn 1" in tool_outs[1]
+        user_msgs = [i for i in req2_in if i.get("role") == "user"]
+        assert len(user_msgs) == 1
+
+        listed = peer.request("session/list", {"cwd": str(tmp_path)})
+        assert any(s["sessionId"] == sid for s in listed["sessions"])
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_read_file_and_grep_files_auto_approved_in_approval_required_mode(tmp_path):
+    f = tmp_path / "sample.py"
+    f.write_text("alpha = 1\nbeta = 2\ngamma = 3\n", encoding="utf-8")
+    srv = FakeResponses([
+        [
+            call("read_file", 1, path="sample.py", start_line=2, end_line=3, description="Read lines 2-3"),
+            call("grep_files", 2, pattern="beta", path=".", glob="*.py", description="Search beta"),
+        ],
+        [say("Found it")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--acp-mode", "approval-required"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "inspect"}]})
+        # Read-only tools must NOT trigger session/request_permission.
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        assert not any(m.get("method") == "session/request_permission" for m in peer.seen)
+        starts = updates(peer, "tool_call")
+        assert {u["kind"] for u in starts} == {"read", "search"}
+        outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert "2: beta = 2" in outs[0] and "1: alpha" not in outs[0]
+        assert "sample.py:2:beta = 2" in outs[1]
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_native_mcp_call_tool_and_subagent_fanout(tmp_path):
+    from test_mcp import STDIO_SERVER
+    script = tmp_path / "mcp_srv.py"
+    script.write_text(STDIO_SERVER, encoding="utf-8")
+    # Sequence: parent turn 1 calls mcp_call + 2 parallel subagents; children answer; parent replies.
+    srv = FakeResponses([
+        [
+            call("mcp_call", 1, server="host", tool="echo",
+                 arguments={"text": "quoted 'sql' ->> json"}, description="Echo via MCP"),
+            call("subagent", 2, task="Return CHILD_A", max_turns=3, description="Child A"),
+            call("subagent", 3, task="Return CHILD_B", max_turns=3, description="Child B"),
+        ],
+        [say("CHILD_REPLY_1")],
+        [say("CHILD_REPLY_2")],
+        [say("All combined")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--mcp-tool", "--subagent-tool"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {
+            "cwd": str(tmp_path),
+            "mcpServers": [{"name": "host", "command": sys.executable, "args": [str(script)], "env": []}],
+        })["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "fan out"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        parent_tools = [t["name"] for t in srv.requests[0]["tools"]]
+        assert "mcp_call" in parent_tools and "subagent" in parent_tools
+        # Children must NOT get the subagent tool (prevents recursion).
+        for child_req in srv.requests[1:3]:
+            assert "subagent" not in [t["name"] for t in child_req["tools"]]
+        outs = [i["output"] for i in srv.requests[3]["input"] if i.get("type") == "function_call_output"]
+        assert "quoted 'sql' ->> json" in outs[0]
+        assert "[subagent " in outs[1] and "[subagent " in outs[2]
+        assert {"CHILD_REPLY_1", "CHILD_REPLY_2"} == {
+            "CHILD_REPLY_1" if "CHILD_REPLY_1" in o else "CHILD_REPLY_2" for o in outs[1:]
+        }
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_multi_provider_service_route():
+    r1 = session.service_route("venice/deepseek-v4-1-flash-uncensored",
+                               {"api_base": "https://api.openuncensored.com/v1"})
+    assert r1 and r1["provider"] == "openai-chat" and r1["model"] == "deepseek-v4-1-flash-uncensored"
+    assert r1["api_key_env"] == "VENICE_API_KEY"
+    r2 = session.service_route("anthropic/claude-opus-5-5", {"api_base": "https://api.openuncensored.com/v1"})
+    assert r2 and r2["provider"] == "anthropic" and r2["model"] == "claude-opus-5-5"
+    # OpenRouter uses org/model slugs natively and must NOT be rerouted.
+    assert session.service_route("anthropic/claude-opus-5.5", {"api_base": "https://openrouter.ai/api/v1"}) is None
+

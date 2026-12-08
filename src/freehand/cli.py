@@ -617,7 +617,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
 
 
 VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
-                 "--models", "--acp-mode", "--deny-pattern"}
+                 "--models", "--acp-mode", "--deny-pattern", "--tool-output-max-chars"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -918,8 +918,20 @@ def _session_overrides(args: argparse.Namespace) -> dict[str, Any]:
                           ("api_key_env", args.api_key_env), ("acp_models", args.acp_models),
                           ("acp_mode", args.acp_mode)) if v
     }
-    if args.edit_tool or os.environ.get("FREEHAND_EDIT_TOOL") == "1":
+    if args.edit_tool or args.coding_tools or os.environ.get("FREEHAND_EDIT_TOOL") == "1":
         overrides["enable_edit_tool"] = True
+    if args.coding_tools or os.environ.get("FREEHAND_READ_TOOLS") == "1":
+        overrides["enable_read_tools"] = True
+    if args.mcp_tool or os.environ.get("FREEHAND_MCP_TOOL") == "1":
+        overrides["enable_mcp_tool"] = True
+    if args.subagent_tool or os.environ.get("FREEHAND_SUBAGENT_TOOL") == "1":
+        overrides["enable_subagent_tool"] = True
+    if args.inline_status or os.environ.get("FREEHAND_INLINE_STATUS") == "1":
+        overrides["inline_status_line"] = True
+    if args.auto_compact or os.environ.get("FREEHAND_AUTO_COMPACT") == "1":
+        overrides["compaction"] = {"enabled": True}
+    if args.tool_output_max_chars:
+        overrides["tool_output_max_chars"] = int(args.tool_output_max_chars)
     if args.trust_cwd or os.environ.get("FREEHAND_TRUST_CWD") == "1":
         overrides["trust_cwd"] = True
     if args.cache_aware_compaction or os.environ.get("FREEHAND_CACHE_AWARE_COMPACTION") == "1":
@@ -1224,6 +1236,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="initial ACP permission mode (default: full-access)")
     parser.add_argument("--edit-tool", dest="edit_tool", action="store_true",
                         help="enable the structured edit_file tool alongside bash (emits native ACP diffs)")
+    parser.add_argument("--coding-tools", dest="coding_tools", action="store_true",
+                        help="enable read_file, grep_files, and edit_file alongside bash")
+    parser.add_argument("--mcp-tool", dest="mcp_tool", action="store_true",
+                        help="expose native mcp_call tool when MCP servers are attached")
+    parser.add_argument("--subagent-tool", dest="subagent_tool", action="store_true",
+                        help="enable lightweight parallel fan-out subagent tool")
+    parser.add_argument("--inline-status", dest="inline_status", action="store_true",
+                        help="append turn status line to the last tool result instead of injecting a user message")
+    parser.add_argument("--auto-compact", dest="auto_compact", action="store_true",
+                        help="enable rolling context compaction as an overflow/threshold safety net")
+    parser.add_argument("--tool-output-max-chars", dest="tool_output_max_chars", type=int,
+                        help="cap inline tool output characters (full output stays saved on disk)")
     parser.add_argument("--trust-cwd", dest="trust_cwd", action="store_true",
                         help="load project AGENTS.md and skills from cwd unless explicitly untrusted")
     parser.add_argument("--deny-pattern", dest="deny_patterns", action="append", default=[],

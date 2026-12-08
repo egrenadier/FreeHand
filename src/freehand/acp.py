@@ -130,19 +130,18 @@ class Conversation:
         self.cancel_done.set()
         self._perm_cancel = threading.Event()
         self.status = "error"
-        self.tool: str | None = None
-        self.tool_name: str = ""
-        self.output = ""
+        self.tools_by_call: dict[str, tuple[str, str]] = {}
+        self._last_tool_key: str | None = None
         self.finished: threading.Thread | None = None
         self.allowed_tools: set[str] = set()
         self._extra_models: list[dict[str, str]] = []
+        self._selected_model_id: str | None = None
         agent = getattr(ctl, "agent", None)
         cfg = agent.cfg if agent is not None else {}
         init_mode = str(cfg.get("acp_mode") or os.environ.get("FREEHAND_ACP_MODE") or "full-access").strip()
         self.mode = init_mode if init_mode in ACP_MODE_IDS else "full-access"
         if agent is not None and request_client is not None:
-            agent.pre_bash_hook = self._approve_bash
-            agent.pre_edit_hook = self._approve_edit
+            agent.pre_tool_hook = self._approve_tool
         ctl.listeners.append(self.event)
 
     def _cfg(self) -> dict[str, Any]:
@@ -150,6 +149,8 @@ class Conversation:
         return agent.cfg if agent is not None else {}
 
     def _current_model(self) -> str:
+        if self._selected_model_id:
+            return self._selected_model_id
         pending = getattr(self.ctl, "pending", {})
         return str(pending.get("model") or self._cfg().get("model") or "default")
 
@@ -223,6 +224,7 @@ class Conversation:
         if model_id not in {m["modelId"] for m in self.available_models()}:
             self._extra_models.append({"modelId": model_id, "name": model_id})
         self.ctl.configure("model", model_id, persist_global=False)
+        self._selected_model_id = model_id
         self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
 
     def set_effort(self, effort: str) -> None:
@@ -240,19 +242,36 @@ class Conversation:
         self.update(sessionUpdate="config_option_update", configOptions=self.config_options())
 
     def _needs_permission(self, tool_name: str) -> bool:
+        if tool_name in ("read_file", "grep_files"):
+            return False
         if self.mode == "full-access" or tool_name in self.allowed_tools:
             return False
         if self.mode == "auto-accept-edits" and tool_name == "edit_file":
             return False
         return True
 
-    def _ask_permission(self, tool_name: str, title: str, kind: str, raw_input: dict[str, Any]) -> str | None:
+    def _tool_kind(self, name: str) -> str:
+        return {
+            "bash": "execute",
+            "edit_file": "edit",
+            "read_file": "read",
+            "grep_files": "search",
+            "mcp_call": "fetch",
+            "subagent": "think",
+        }.get(name, "other")
+
+    def _ask_permission(self, tool_name: str, title: str, kind: str, raw_input: dict[str, Any],
+                        call_id: str = "") -> str | None:
         if not self._needs_permission(tool_name) or self._request_client is None:
             return None
+        with self.lock:
+            pair = self.tools_by_call.get(call_id) or (
+                self.tools_by_call.get(self._last_tool_key) if self._last_tool_key else None)
+            tool_call_id = pair[0] if pair else uuid.uuid4().hex
         params = {
             "sessionId": self.ctl.dir.name,
             "toolCall": {
-                "toolCallId": self.tool or uuid.uuid4().hex,
+                "toolCallId": tool_call_id,
                 "title": title,
                 "kind": kind,
                 "status": "pending",
@@ -279,12 +298,9 @@ class Conversation:
             return None
         return "denied by user"
 
-    def _approve_bash(self, cmd: str) -> str | None:
-        return self._ask_permission("bash", cmd[:120] or "bash", "execute", {"command": cmd})
-
-    def _approve_edit(self, args: dict[str, Any]) -> str | None:
-        title = str(args.get("description") or args.get("resolved_path") or args.get("path") or "edit_file")
-        return self._ask_permission("edit_file", title, "edit", args)
+    def _approve_tool(self, name: str, args: dict[str, Any], call_id: str) -> str | None:
+        title = str(args.get("description") or args.get("command") or args.get("path") or name)[:120]
+        return self._ask_permission(name, title, self._tool_kind(name), args, call_id=call_id)
 
     def update(self, **update: Any) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update",
@@ -295,29 +311,40 @@ class Conversation:
             self.update(sessionUpdate=kind, content={"type": "text", "text": text})
 
     def start_tool(self, event: dict[str, Any]) -> None:
-        self.tool = uuid.uuid4().hex
-        self.output = ""
+        key = str(event.get("call_id") or "_default")
+        tid = uuid.uuid4().hex
+        self.tools_by_call[key] = (tid, "")
+        self._last_tool_key = key
         args = event.get("args") or {}
         name = event.get("name", "tool")
-        self.tool_name = name
-        kind = "execute" if name == "bash" else ("edit" if name == "edit_file" else "other")
+        kind = self._tool_kind(name)
         extra: dict[str, Any] = {}
-        if name == "edit_file" and isinstance(args.get("path"), str) and args["path"].strip():
-            raw = Path(args["path"].strip())
-            if not raw.is_absolute():
-                raw = Path(self._cfg().get("workdir") or ".") / raw
-            extra["locations"] = [{"path": str(raw.resolve())}]
-        self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
+        if name in ("edit_file", "read_file", "grep_files"):
+            raw_p = str(args.get("path") or ("." if name == "grep_files" else "")).strip()
+            if raw_p:
+                raw = Path(raw_p)
+                if not raw.is_absolute():
+                    raw = Path(self._cfg().get("workdir") or ".") / raw
+                loc: dict[str, Any] = {"path": str(raw.resolve())}
+                if name == "read_file" and isinstance(args.get("start_line"), int) and args["start_line"] > 0:
+                    loc["line"] = args["start_line"]
+                extra["locations"] = [loc]
+        self.update(sessionUpdate="tool_call", toolCallId=tid, title=str(args.get("description") or name),
                     kind=kind, status="in_progress", rawInput=args, **extra)
 
-    def tool_update(self, text: str, status: str, diff: dict[str, Any] | None = None) -> None:
-        if self.tool:
-            blocks: list[dict[str, Any]] = []
-            if diff and isinstance(diff.get("path"), str):
-                blocks.append({"type": "diff", "path": diff["path"],
-                               "oldText": diff.get("oldText"), "newText": str(diff.get("newText") or "")})
-            blocks.append({"type": "content", "content": {"type": "text", "text": text}})
-            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status, content=blocks)
+    def tool_update(self, text: str, status: str, diff: dict[str, Any] | None = None,
+                    call_id: str | None = None) -> None:
+        key = str(call_id or self._last_tool_key or "")
+        pair = self.tools_by_call.get(key)
+        if not pair:
+            return
+        tid = pair[0]
+        blocks: list[dict[str, Any]] = []
+        if diff and isinstance(diff.get("path"), str):
+            blocks.append({"type": "diff", "path": diff["path"],
+                           "oldText": diff.get("oldText"), "newText": str(diff.get("newText") or "")})
+        blocks.append({"type": "content", "content": {"type": "text", "text": text}})
+        self.update(sessionUpdate="tool_call_update", toolCallId=tid, status=status, content=blocks)
 
     def _emit_usage(self, data: dict[str, Any]) -> None:
         used = max(0, int(data.get("last_context_tokens") or 0))
@@ -331,9 +358,12 @@ class Conversation:
 
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
+            kind = event["type"]
+            if kind == "title" and event.get("title"):
+                self.update(sessionUpdate="session_info_update", title=str(event["title"]))
+                return
             if not self.active:
                 return
-            kind = event["type"]
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind in ("retry", "transport_fallback"):
@@ -341,16 +371,25 @@ class Conversation:
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
             elif kind == "tool_start":
                 self.start_tool(event)
-            elif kind == "tool_output" and self.tool:
-                self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
-                self.tool_update(self.output, "in_progress")
+            elif kind == "tool_output":
+                key = str(event.get("call_id") or self._last_tool_key or "")
+                pair = self.tools_by_call.get(key)
+                if pair:
+                    buf = (pair[1] + event.get("delta", ""))[:control.OUTPUT_MAX]
+                    self.tools_by_call[key] = (pair[0], buf)
+                    self.tool_update(buf, "in_progress", call_id=key)
             elif kind == "tool_end":
+                key = str(event.get("call_id") or self._last_tool_key or "")
                 self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed",
-                                 diff=event.get("diff"))
-                self.tool = None
-                self.tool_name = ""
+                                 diff=event.get("diff"), call_id=key)
+                self.tools_by_call.pop(key, None)
             elif kind == "usage":
                 self._emit_usage(event)
+            elif kind == "compaction_start":
+                self.update(sessionUpdate="compaction_update", status="in_progress")
+            elif kind == "compaction":
+                ok = event.get("kind") != "compaction_failed"
+                self.update(sessionUpdate="compaction_update", status="completed" if ok else "failed")
             elif kind == "turn_end":
                 self.status = event["status"]
                 if self.status not in ("replied", "interrupted", "error"):
@@ -378,9 +417,9 @@ class Conversation:
                 with self.lock:
                     if not self.cancel_done.is_set():
                         continue
-                    if self.tool:
-                        self.tool_update(self.output, "failed")
-                        self.tool = None
+                    for key, (_tid, buf) in list(self.tools_by_call.items()):
+                        self.tool_update(buf, "failed", call_id=key)
+                    self.tools_by_call.clear()
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.cancelled or self.status == "interrupted":
@@ -423,7 +462,7 @@ class Conversation:
             elif kind == "tool":
                 self.start_tool(event)
                 self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                self.tools_by_call.clear()
 
     def close(self) -> None:
         self.cancel()
@@ -532,10 +571,21 @@ class Server:
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
+                                          "sessionCapabilities": {"list": {}},
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
+        if method == "session/list":
+            raw_cwd = params.get("cwd")
+            if raw_cwd is not None:
+                cwd_p = Path(string(params, "cwd")).resolve()
+                rows = session.for_cwd(cwd_p, interactive_only=False)
+            else:
+                rows = session.all_sessions()[:50]
+            out = [{"sessionId": r["id"], "cwd": str(r.get("cwd") or ""),
+                    **({"title": r["title"]} if r.get("title") else {})} for r in rows]
+            return {"sessions": out}
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
         if method not in ("session/prompt", "session/cancel", "session/set_model",
@@ -602,6 +652,7 @@ class Server:
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
+            ctl.agent.mcp_server_names = list(names)
             if load and not ctl.fresh:
                 ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
                                    "The current server list replaces the earlier list.\n"

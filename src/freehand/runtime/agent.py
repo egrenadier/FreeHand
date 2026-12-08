@@ -21,6 +21,7 @@ Standard library only, Python 3.9+: the runtime is copied into task containers t
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
 import errno
 import getpass
@@ -173,6 +174,8 @@ PRICING: dict[str, dict[str, Any]] = {
     "qwen3.8-27b-uncensored-fast": _per_million(0.25, 0.04, 0.25, 1.20),
     "qwen3.8-27b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
     "qwen4-35b-a3b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
+    # Venice AI ZDR abliterated DeepSeek V4.1 Flash
+    "deepseek-v4-1-flash-uncensored": _per_million(0.33, 0.00825, 0.33, 1.32),
 }
 
 
@@ -242,6 +245,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
     "enable_edit_tool": False,
+    "enable_read_tools": False,
+    "enable_mcp_tool": False,
+    "enable_subagent_tool": False,
+    "parallel_tool_execution": True,
+    "inline_status_line": False,
     "bash_deny_patterns": [],
     "cache_aware_compaction": False,
     "compaction_hint_ratio": 0.6,
@@ -330,6 +338,8 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
+                "cwd": {"type": "string",
+                        "description": "optional working directory (relative to workdir or absolute)"},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
             },
             "required": ["command"],
@@ -359,6 +369,97 @@ def edit_tool_spec() -> dict[str, Any]:
                 "description": {"type": "string", "description": "Concise description of the edit"},
             },
             "required": ["path", "old_text", "new_text", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def read_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "read_file",
+        "description": (
+            "Read a bounded slice of a text file with line numbers (default up to 200 lines, max 250). "
+            "Prefer read_file over bash cat/sed for clean file inspection."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
+                "start_line": {"type": "integer", "description": "1-based starting line (default 1)"},
+                "end_line": {"type": "integer", "description": "1-based inclusive end line (optional)"},
+                "description": {"type": "string", "description": "Concise description of what is being read"},
+            },
+            "required": ["path", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def grep_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "grep_files",
+        "description": (
+            "Search files with ripgrep/regex and return bounded file:line matches (max 50 default, 200 cap). "
+            "Prefer grep_files over bash rg/grep."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regex pattern to search for"},
+                "path": {"type": "string", "description": "Directory or file to search (default workdir)"},
+                "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.py'"},
+                "max_results": {"type": "integer", "description": "Max matches to return (1-200, default 50)"},
+                "description": {"type": "string", "description": "Concise description of the search"},
+            },
+            "required": ["pattern", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def mcp_tool_spec(servers: list[str]) -> dict[str, Any]:
+    listed = ", ".join(servers) if servers else "configured servers"
+    return {
+        "type": "function",
+        "name": "mcp_call",
+        "description": (
+            f"Call an MCP server tool directly with JSON arguments (available servers: {listed}). "
+            "Pass tool='__list__' to inspect available tools on a server. Prefer mcp_call over bash CLI calls."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "MCP server name"},
+                "tool": {"type": "string", "description": "Tool name, or '__list__' to list tools on that server"},
+                "arguments": {"type": "object", "description": "JSON arguments object for the tool"},
+                "description": {"type": "string", "description": "Concise description of the MCP call"},
+            },
+            "required": ["server", "tool", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def subagent_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "subagent",
+        "description": (
+            "Spawn a focused child Freehand agent in a clean context window to research or analyze an independent "
+            "subtask and return a concise summary. Call multiple subagents in one turn to run them in parallel."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Self-contained prompt and expected output for the child"},
+                "model": {"type": "string", "description": "Optional model slug override (defaults to current model)"},
+                "max_turns": {"type": "integer", "description": "Max turns for child (1-50, default 25)"},
+                "read_only": {"type": "boolean", "description": "Disable edit_file in child (default true)"},
+                "description": {"type": "string", "description": "Short label for the subagent task"},
+            },
+            "required": ["task", "description"],
             "additionalProperties": False,
         },
     }
@@ -409,7 +510,14 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",), "edit_file": ("path", "old_text", "new_text")}
+REQUIRED_ARGS = {
+    "bash": ("command",),
+    "edit_file": ("path", "old_text", "new_text"),
+    "read_file": ("path",),
+    "grep_files": ("pattern",),
+    "mcp_call": ("server", "tool"),
+    "subagent": ("task",),
+}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -589,8 +697,9 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     head = limit // 2
     tail = limit - head
     removed = len(text) - head - tail
-    where = f"; full output: {full_path}" if full_path else ""
-    return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
+    lines = text.count("\n") + 1
+    where = f"; full output ({len(text):,} chars / {lines:,} lines): {full_path}" if full_path else ""
+    return text[:head] + f"\n…[{removed:,} chars truncated{where}]…\n" + text[-tail:]
 
 
 class ModelError(Exception):
@@ -777,8 +886,11 @@ class Agent:
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._cancel_lock = threading.Lock() # synchronizes cancel() with _procs / _abort registration
+        self._state_lock = threading.Lock()  # serializes journal/meta updates across parallel tool threads
+        self._proc: subprocess.Popen | None = None    # kept for single-call callers; all active procs live in _procs
+        self._procs: set[subprocess.Popen] = set()
+        self._child_cancels: list[Callable[[], None]] = []
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -796,8 +908,11 @@ class Agent:
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.pre_edit_hook: Callable[[dict[str, Any]], str | None] | None = None
+        self.pre_tool_hook: Callable[[str, dict[str, Any], str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
-        self._last_edit_diff: dict[str, Any] | None = None
+        self.mcp_caller: Callable[[str, str, dict[str, Any]], str] | None = None
+        self.mcp_server_names: list[str] = []
+        self.subagent_runner: Callable[[str, str | None, int, bool, threading.Event], str] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -809,8 +924,15 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         specs = tool_specs(self.user)
+        if self.cfg.get("enable_read_tools"):
+            specs.append(read_tool_spec())
+            specs.append(grep_tool_spec())
         if self.cfg.get("enable_edit_tool"):
             specs.append(edit_tool_spec())
+        if self.cfg.get("enable_mcp_tool") and self.mcp_caller is not None and self.mcp_server_names:
+            specs.append(mcp_tool_spec(self.mcp_server_names))
+        if self.cfg.get("enable_subagent_tool") and self.subagent_runner is not None:
+            specs.append(subagent_tool_spec())
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -845,14 +967,23 @@ class Agent:
                 pass
 
     def cancel(self) -> None:
-        """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
+        """Stop the running turn: cut the model response, kill running commands; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
-        if proc is not None:
+            procs = list(self._procs)
+            if self._proc is not None and self._proc not in procs:
+                procs.append(self._proc)
+            children = list(self._child_cancels)
+            resp, abort = self._resp, self._abort
+        for proc in procs:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
+                pass
+        for stop_child in children:
+            try:
+                stop_child()
+            except Exception:  # noqa: BLE001
                 pass
         if abort is not None:
             try:
@@ -1572,14 +1703,24 @@ class Agent:
             return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
-        cwd = self.cfg.get("workdir") or "/app"
-        Path(cwd).mkdir(parents=True, exist_ok=True)
+        base_cwd = Path(self.cfg.get("workdir") or "/app")
+        raw_cwd = args.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            cand = Path(raw_cwd.strip())
+            cwd_path = cand if cand.is_absolute() else (base_cwd / cand)
+            if not cwd_path.is_dir():
+                return f"bash: cwd {cwd_path} does not exist; the command was not run"
+            cwd = str(cwd_path.resolve())
+        else:
+            cwd = str(base_cwd)
+            base_cwd.mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
         policy_hit = self._check_bash_policy(cmd)
         if policy_hit:
-            self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit, command=cmd[:500])
+            with self._state_lock:
+                self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit, command=cmd[:500])
             return f"bash: blocked by policy (matched {policy_hit!r}); the command was not run"
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
@@ -1595,6 +1736,7 @@ class Agent:
                                  stdin=subprocess.DEVNULL, start_new_session=True, env=env)
             with self._cancel_lock:
                 self._proc = p
+                self._procs.add(p)
                 cancelled = self._cancel.is_set()
             if cancelled:
                 try:
@@ -1620,7 +1762,9 @@ class Agent:
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
-                    self._proc = None
+                    self._procs.discard(p)
+                    if self._proc is p:
+                        self._proc = None
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1639,8 +1783,10 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
-        self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        with self._state_lock:
+            self.meta["bash_calls"] += 1
+            self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                         chars=len(text), output=str(outfile))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
@@ -1670,13 +1816,13 @@ class Agent:
                     return pat
         return None
 
-    def tool_edit_file(self, args: dict[str, Any], k: int) -> str:
+    def tool_edit_file(self, args: dict[str, Any], k: int) -> tuple[str, dict[str, Any] | None]:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):
             self._check_cancel()
         raw_path = str(args.get("path") or "").strip()
         if not raw_path:
-            return "edit_file: path must be non-empty; nothing was changed"
+            return "edit_file: path must be non-empty; nothing was changed", None
         cwd = Path(self.cfg.get("workdir") or "/app")
         target = Path(raw_path)
         if not target.is_absolute():
@@ -1685,7 +1831,7 @@ class Agent:
         if self.pre_edit_hook:
             blocked = self.pre_edit_hook({**args, "resolved_path": str(target)})
             if blocked:
-                return f"edit_file: blocked by hook: {blocked}"
+                return f"edit_file: blocked by hook: {blocked}", None
         old_text = str(args.get("old_text") or "")
         new_text = str(args.get("new_text") or "")
         replace_all = bool(args.get("replace_all", False))
@@ -1695,22 +1841,165 @@ class Agent:
             after = new_text
         else:
             if not existed or before is None:
-                return f"edit_file: {target} does not exist; pass old_text='' to create it"
+                return f"edit_file: {target} does not exist; pass old_text='' to create it", None
             count = before.count(old_text)
             if count == 0:
-                return f"edit_file: old_text not found in {target}; nothing was changed"
+                return f"edit_file: old_text not found in {target}; nothing was changed", None
             if count > 1 and not replace_all:
-                return f"edit_file: old_text matched {count} times in {target}; add context or set replace_all=true"
+                return (f"edit_file: old_text matched {count} times in {target}; "
+                        "add context or set replace_all=true"), None
             after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.freehand.{os.getpid()}.tmp")
+        tmp = target.with_name(f".{target.name}.freehand.{os.getpid()}.{k}.tmp")
         tmp.write_text(after, encoding="utf-8")
         os.replace(tmp, target)
-        self.meta["patches"] = self.meta.get("patches", 0) + 1
-        self._last_edit_diff = {"path": str(target), "oldText": before, "newText": after}
-        self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
+        diff = {"path": str(target), "oldText": before, "newText": after}
+        with self._state_lock:
+            self.meta["patches"] = self.meta.get("patches", 0) + 1
+            self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
         action = "created" if not existed else "updated"
-        return f"edit_file: {action} {target} ({len(after)} chars)"
+        return f"edit_file: {action} {target} ({len(after)} chars)", diff
+
+    def tool_read_file(self, args: dict[str, Any], k: int) -> str:
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return "read_file: path must be non-empty"
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.is_file():
+            return f"read_file: {target} does not exist or is not a file"
+        raw = target.read_bytes()
+        if b"\x00" in raw[:8192]:
+            return f"read_file: {target} looks like a binary file ({len(raw):,} bytes)"
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        total = len(lines)
+        start = max(1, int(args.get("start_line") or 1))
+        end_arg = args.get("end_line")
+        end = int(end_arg) if end_arg is not None else min(total, start + 199)
+        if end - start + 1 > 250:
+            end = start + 249
+        end = min(total, max(start - 1, end))
+        shown = [f"{i}: {lines[i - 1][:500]}" for i in range(start, end + 1)]
+        header = f"[read_file {target}: lines {start}-{end} of {total}]"
+        if end < total:
+            header += f" ({total - end} more lines)"
+        out = header + ("\n" + "\n".join(shown) if shown else "\n(empty)")
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        with self._state_lock:
+            self.journal("tool_result", tool="read_file", path=str(target), lines=len(shown), total=total)
+        return truncate_middle(out, limit, None)
+
+    def tool_grep_files(self, args: dict[str, Any], k: int) -> str:
+        pattern = str(args.get("pattern") or "")
+        if not pattern:
+            return "grep_files: pattern must be non-empty"
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        raw_path = str(args.get("path") or ".").strip()
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.exists():
+            return f"grep_files: {target} does not exist"
+        max_res = min(200, max(1, int(args.get("max_results") or 50)))
+        glob_pat = str(args.get("glob") or "").strip()
+        rg_bin = shutil.which("rg")
+        matches: list[str] = []
+        truncated = False
+        if rg_bin:
+            argv = [rg_bin, "--no-heading", "--line-number", "--color=never",
+                    "--max-columns=240", "--max-columns-preview"]
+            if glob_pat:
+                argv.extend(["--glob", glob_pat])
+            argv.extend(["--", pattern, str(target)])
+            p = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=30)
+            if p.returncode not in (0, 1):
+                return f"grep_files: rg failed (exit {p.returncode}): {p.stderr.strip()[:400]}"
+            for line in p.stdout.splitlines():
+                if len(matches) >= max_res:
+                    truncated = True
+                    break
+                matches.append(line[:260])
+        else:
+            try:
+                rx = re.compile(pattern)
+            except re.error as exc:
+                return f"grep_files: invalid regex ({exc})"
+            import fnmatch
+            files = [target] if target.is_file() else [p for p in sorted(target.rglob("*")) if p.is_file()]
+            for fp in files:
+                if ".git" in fp.parts:
+                    continue
+                if glob_pat and not fnmatch.fnmatch(fp.name, glob_pat):
+                    continue
+                try:
+                    data = fp.read_bytes()
+                    if b"\x00" in data[:4096]:
+                        continue
+                    for lno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                        if rx.search(line):
+                            if len(matches) >= max_res:
+                                truncated = True
+                                break
+                            matches.append(f"{fp}:{lno}:{line[:240]}")
+                except OSError:
+                    continue
+                if truncated:
+                    break
+        with self._state_lock:
+            self.journal("tool_result", tool="grep_files", pattern=pattern[:120], matches=len(matches))
+        if not matches:
+            return f"[grep_files: 0 matches for {pattern!r} in {target}]"
+        tail = f"\n[capped at {max_res} matches; narrow path/pattern/glob for more]" if truncated else ""
+        return "\n".join(matches) + tail
+
+    def tool_mcp_call(self, args: dict[str, Any], k: int) -> str:
+        if self.mcp_caller is None:
+            return "mcp_call: MCP caller is not configured in this session"
+        server = str(args.get("server") or "").strip()
+        tool = str(args.get("tool") or "").strip()
+        tool_args = args.get("arguments")
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return "mcp_call: arguments must be a JSON object"
+        raw = self.mcp_caller(server, tool, tool_args)
+        outfile = self.out_path(k)
+        outfile.write_text(raw, encoding="utf-8")
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        with self._state_lock:
+            self.journal("tool_result", tool="mcp_call", server=server, mcp_tool=tool, chars=len(raw))
+        return truncate_middle(raw, limit, str(outfile))
+
+    def tool_subagent(self, args: dict[str, Any], k: int) -> str:
+        if self.subagent_runner is None:
+            return "subagent: subagent runner is not configured in this session"
+        task = str(args.get("task") or "").strip()
+        if not task:
+            return "subagent: task must be non-empty"
+        model = str(args.get("model") or "").strip() or None
+        max_turns = min(50, max(1, int(args.get("max_turns") or 25)))
+        read_only = bool(args.get("read_only", True))
+        stop_ev = threading.Event()
+        with self._cancel_lock:
+            if self._cancel.is_set():
+                raise Cancelled()
+            self._child_cancels.append(stop_ev.set)
+        try:
+            out = self.subagent_runner(task, model, max_turns, read_only, stop_ev)
+        finally:
+            with self._cancel_lock:
+                try:
+                    self._child_cancels.remove(stop_ev.set)
+                except ValueError:
+                    pass
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        with self._state_lock:
+            self.journal("tool_result", tool="subagent", model=model or self.cfg.get("model"), chars=len(out))
+        return truncate_middle(out, limit, None)
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1963,41 +2252,83 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
+            prepared: list[tuple[int, dict[str, Any], str, dict[str, Any], str | None, str]] = []
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
-                name = call.get("name")
+                name = str(call.get("name") or "")
+                cid = str(call.get("call_id") or f"call_{self.meta['turn']}_{k}")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
+                    args, err_res = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
+                    err_res = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
-                self._last_edit_diff = None
-                if result is None:
-                    try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
-                        elif name == "edit_file" and self.cfg.get("enable_edit_tool"):
-                            result = self.tool_edit_file(args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                extra = {"diff": self._last_edit_diff} if self._last_edit_diff else {}
-                self.observe("tool_end", name=name, args=args, result=result, **extra)
+                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))
+                self.observe("tool_start", call_id=cid, name=name, args=args,
+                             output=str(self.out_path(k)) if name == "bash" and err_res is None else None)
+                prepared.append((k, call, name, args, err_res, cid))
+
+            def _exec_one(entry: tuple[int, dict[str, Any], str, dict[str, Any], str | None, str]
+                          ) -> tuple[str, dict[str, Any] | None]:
+                k, _call, name, args, err_res, cid = entry
+                if err_res is not None:
+                    return err_res, None
+                self._check_cancel()
+                if name == "bash":
+                    policy_hit = self._check_bash_policy(str(args.get("command") or ""))
+                    if policy_hit:
+                        with self._state_lock:
+                            self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit,
+                                         command=str(args.get("command") or "")[:500])
+                        return f"bash: blocked by policy (matched {policy_hit!r}); the command was not run", None
+                if self.pre_tool_hook is not None:
+                    blocked = self.pre_tool_hook(name, args, cid)
+                    if blocked:
+                        return f"{name}: blocked by hook: {blocked}", None
+                try:
+                    if name == "bash":
+                        return self.tool_bash(args, k), None
+                    if name == "edit_file" and self.cfg.get("enable_edit_tool"):
+                        return self.tool_edit_file(args, k)
+                    if name == "read_file" and self.cfg.get("enable_read_tools"):
+                        return self.tool_read_file(args, k), None
+                    if name == "grep_files" and self.cfg.get("enable_read_tools"):
+                        return self.tool_grep_files(args, k), None
+                    if name == "mcp_call" and self.cfg.get("enable_mcp_tool"):
+                        return self.tool_mcp_call(args, k), None
+                    if name == "subagent" and self.cfg.get("enable_subagent_tool"):
+                        return self.tool_subagent(args, k), None
+                    return f"unknown tool {name}", None
+                except Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+                    res = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                    with self._state_lock:
+                        self.journal("tool_error", tool=name, error=res[:3000])
+                    return res, None
+
+            outcomes: list[tuple[str, dict[str, Any] | None]]
+            if len(prepared) > 1 and self.cfg.get("parallel_tool_execution", True):
+                workers = min(len(prepared), 8)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_exec_one, entry) for entry in prepared]
+                    outcomes = [f.result() for f in futures]
+            else:
+                outcomes = [_exec_one(entry) for entry in prepared]
+
+            inline_status = bool(self.cfg.get("inline_status_line") and self.cfg.get("status_line", True) and prepared)
+            status_text = self.status_line() if self.cfg.get("status_line", True) else ""
+            for idx, (entry, (result, diff)) in enumerate(zip(prepared, outcomes)):
+                _k, call, name, args, _err_res, cid = entry
+                wire_result = (result + "\n" + status_text) if (inline_status and idx == len(prepared) - 1) else result
+                self.items.append(self.provider.tool_result(call.get("call_id"), wire_result))
+                extra = {"diff": diff} if diff else {}
+                self.observe("tool_end", call_id=cid, name=name, args=args, result=result, **extra)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+            if self.cfg.get("status_line", True) and not inline_status:
+                self.append_note(status_text)
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")

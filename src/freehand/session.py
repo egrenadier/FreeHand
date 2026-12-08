@@ -47,10 +47,32 @@ CACHE_COMPACTION_NOTE = ("\n## Prompt cache & context management\n\n"
                          "Keep earlier turns in transcript.json unmodified while context is well below the window so "
                          "prefix caching stays warm. Compact transcript.json only when context grows large or the "
                          "harness status line flags high context.\n")
+
+
+def _tools_note(cfg: dict[str, Any]) -> str:
+    extras: list[str] = []
+    if cfg.get("enable_read_tools"):
+        extras.append("`read_file` and `grep_files` for bounded file reads and search")
+    if cfg.get("enable_edit_tool"):
+        extras.append("`edit_file` for exact file edits and native diffs")
+    if cfg.get("enable_mcp_tool"):
+        extras.append("`mcp_call` for direct JSON MCP calls instead of bash CLI quoting")
+    if cfg.get("enable_subagent_tool"):
+        extras.append("`subagent` to fan out independent read/research subtasks in clean contexts")
+    if not extras:
+        return ""
+    return ("\n## Parallel tools & ergonomics\n\n"
+            "Multiple independent tool calls emitted in one turn execute concurrently in parallel; batch independent "
+            "reads, searches, probes, or subagents in a single turn. Pass `cwd` to `bash` instead of prefixing "
+            "`cd ... &&`. Prefer " + "; ".join(extras) + ".\n")
+
+
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "enable_edit_tool", "bash_deny_patterns", "cache_aware_compaction",
+                 "next_question", "enable_edit_tool", "enable_read_tools", "enable_mcp_tool", "enable_subagent_tool",
+                 "parallel_tool_execution", "inline_status_line", "tool_output_max_chars",
+                 "bash_deny_patterns", "cache_aware_compaction",
                  "compaction_hint_ratio", "model_pricing", "acp_models", "acp_mode", "trusted_roots",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
@@ -67,6 +89,9 @@ SERVICES: dict[str, dict[str, Any]] = {
     "openuncensored": {"label": "OpenUncensored", "provider": providers.CHAT, "api_key_env": "OPENUNCENSORED_API_KEY",
                        "api_base": "https://api.openuncensored.com/v1",
                        "model": "deepseek-v4.1-flash-1017-uncensored"},
+    "venice": {"label": "Venice AI (ZDR)", "provider": providers.CHAT, "api_key_env": "VENICE_API_KEY",
+               "api_base": "https://api.venice.ai/api/v1",
+               "model": "deepseek-v4-1-flash-uncensored"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
                "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
                "model": "gemini-4-neon"},
@@ -160,7 +185,8 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "kimi-k3.1-pro-uncensored": 1048576, "ergo-uncensored": 1048576,
                    "inkling-2-small-uncensored": 262144, "inkling-2-mini-uncensored": 1048576,
                    "qwen3.8-27b-uncensored-fast": 1048576, "qwen3.8-27b-uncensored": 1048576,
-                   "qwen4-35b-a3b-uncensored": 262144}
+                   "qwen4-35b-a3b-uncensored": 262144,
+                   "deepseek-v4-1-flash-uncensored": 1048576}
 MODELS_TTL_S = 24 * 3600
 
 
@@ -377,6 +403,29 @@ def service_settings(service: str, places: dict[str, str] | None = None, model: 
         base = base.replace("{" + place + "}", value)
     return {"api_base": base, **{k: preset[k] for k in ("api_key_env", "model", "auth") if k in preset},
             **({"model": model} if model else {})}
+
+
+def service_route(model: str, current_cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Resolve `<service>/<model>` slugs against built-in SERVICES when not using OpenRouter/gateway."""
+    if "/" not in model:
+        return None
+    cur_base = str((current_cfg or {}).get("api_base") or "").lower()
+    if "openrouter.ai" in cur_base:
+        return None
+    prefix, slug = model.split("/", 1)
+    spec = SERVICES.get(prefix)
+    if not spec or not slug or "{" in str(spec.get("api_base") or ""):
+        return None
+    prov = providers.get(spec["provider"])
+    out: dict[str, Any] = {
+        "provider": spec["provider"],
+        "model": slug,
+        "api_key_env": spec.get("api_key_env") or prov.api_key_env,
+        "api_base": spec.get("api_base") or prov.api_base,
+    }
+    if spec.get("auth"):
+        out["auth"] = spec["auth"]
+    return out
 
 
 def service_of(provider: str, api_base: str) -> str | None:
@@ -601,6 +650,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
+    prompt += _tools_note(config)
     prompt += CACHE_COMPACTION_NOTE if config.get("cache_aware_compaction") else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
