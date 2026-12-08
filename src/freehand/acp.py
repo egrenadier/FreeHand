@@ -259,6 +259,7 @@ class Conversation:
             "glob_files": "search",
             "mcp_call": "fetch",
             "subagent": "think",
+            "verify": "think",
         }.get(name, "other")
 
     def _ask_permission(self, tool_name: str, title: str, kind: str, raw_input: dict[str, Any],

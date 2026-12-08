@@ -617,7 +617,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
 
 
 VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
-                 "--models", "--acp-mode", "--deny-pattern", "--tool-output-max-chars"}
+                 "--models", "--acp-mode", "--deny-pattern", "--tool-output-max-chars",
+                 "--verify-model", "--verify-min-tools"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -932,6 +933,13 @@ def _session_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["compaction"] = {"enabled": True}
     if args.tool_output_max_chars:
         overrides["tool_output_max_chars"] = int(args.tool_output_max_chars)
+    if args.verify or os.environ.get("FREEHAND_VERIFY") == "1":
+        overrides["verify_on_finish"] = True
+    verify_model = args.verify_model or os.environ.get("FREEHAND_VERIFY_MODEL")
+    if verify_model:
+        overrides["verify_model"] = verify_model
+    if args.verify_min_tools:
+        overrides["verify_min_tools"] = int(args.verify_min_tools)
     if args.trust_cwd or os.environ.get("FREEHAND_TRUST_CWD") == "1":
         overrides["trust_cwd"] = True
     if args.cache_aware_compaction or os.environ.get("FREEHAND_CACHE_AWARE_COMPACTION") == "1":
@@ -1248,6 +1256,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="enable rolling context compaction as an overflow/threshold safety net")
     parser.add_argument("--tool-output-max-chars", dest="tool_output_max_chars", type=int,
                         help="cap inline tool output characters (full output stays saved on disk)")
+    parser.add_argument("--verify", dest="verify", action="store_true",
+                        help="run deterministic lint/vet checks + one-shot read-only verifier before finishing")
+    parser.add_argument("--verify-model", dest="verify_model",
+                        help="optional model override for the independent post-turn verifier")
+    parser.add_argument("--verify-min-tools", dest="verify_min_tools", type=int,
+                        help="minimum tool calls in a read-only turn before triggering the LLM verifier (default 8)")
     parser.add_argument("--trust-cwd", dest="trust_cwd", action="store_true",
                         help="load project AGENTS.md and skills from cwd unless explicitly untrusted")
     parser.add_argument("--deny-pattern", dest="deny_patterns", action="append", default=[],

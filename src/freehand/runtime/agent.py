@@ -252,6 +252,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "parallel_tool_execution": True,
     "inline_status_line": False,
     "wrap_up_on_max_turns": False,
+    "verify_on_finish": False,
+    "verify_model": None,
+    "verify_min_tools": 8,
     "bash_deny_patterns": [],
     "cache_aware_compaction": False,
     "compaction_hint_ratio": 0.6,
@@ -332,9 +335,9 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "type": "function",
         "name": "bash",
         "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr "
+            "and exit code; killed after timeout_s seconds (default 120s; pass higher timeout_s for slow builds/tests "
+            "and run them synchronously instead of nohup+sleep). Only use nohup for daemons that outlive the command."
         ),
         "parameters": {
             "type": "object",
@@ -949,6 +952,8 @@ class Agent:
         self.mcp_caller: Callable[[str, str, dict[str, Any]], str] | None = None
         self.mcp_server_names: list[str] = []
         self.subagent_runner: Callable[..., str] | None = None
+        self.verifier_runner: Callable[[dict[str, Any], threading.Event], tuple[bool, str, float]] | None = None
+        self._turn_edited: set[str] = set()
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -1894,6 +1899,11 @@ class Agent:
         diff = {"path": str(target), "oldText": before, "newText": after}
         with self._state_lock:
             self.meta["patches"] = self.meta.get("patches", 0) + 1
+            try:
+                rel_p = str(target.relative_to(cwd.resolve()))
+            except ValueError:
+                rel_p = str(target)
+            self._turn_edited.add(rel_p)
             self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
         action = "created" if not existed else "updated"
         return f"edit_file: {action} {target} ({len(after)} chars)", diff
@@ -2310,12 +2320,176 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _git_dirty_files(self) -> set[str]:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return set()
+        try:
+            p = subprocess.run([git_bin, "status", "--porcelain"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        if p.returncode != 0:
+            return set()
+        out: set[str] = set()
+        for line in p.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            out.add(path_part.strip('"'))
+        return out
+
+    def _git_diff_text(self, max_chars: int = 16000) -> str:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return ""
+        try:
+            p = subprocess.run([git_bin, "diff", "HEAD"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if p.returncode != 0:
+            return ""
+        return truncate_middle(p.stdout, max_chars, None) if len(p.stdout) > max_chars else p.stdout
+
+    def _git_untracked_files(self) -> set[str]:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return set()
+        try:
+            p = subprocess.run([git_bin, "ls-files", "--others", "--exclude-standard"], cwd=str(cwd),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return {l.strip() for l in p.stdout.splitlines() if l.strip()} if p.returncode == 0 else set()
+
+    def _run_deterministic_checks(self, changed: set[str]) -> tuple[list[str], list[str]]:
+        cwd = Path(self.cfg.get("workdir") or "/app").resolve()
+        existing: list[tuple[str, Path]] = []
+        for rel in sorted(changed):
+            p = Path(rel)
+            abs_p = p if p.is_absolute() else (cwd / p)
+            if abs_p.is_file():
+                try:
+                    disp = str(abs_p.resolve().relative_to(cwd))
+                except ValueError:
+                    disp = str(abs_p)
+                existing.append((disp, abs_p.resolve()))
+        passed: list[str] = []
+        failures: list[str] = []
+        go_files = [(d, p) for d, p in existing if p.suffix == ".go"]
+        if go_files:
+            gofmt = shutil.which("gofmt")
+            if gofmt:
+                try:
+                    res = subprocess.run([gofmt, "-l", *[str(p) for _, p in go_files]], cwd=str(cwd),
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                    bad = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+                    if bad:
+                        failures.append("gofmt unformatted files: " + ", ".join(bad[:20]))
+                    else:
+                        passed.append("gofmt")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            go_bin = shutil.which("go")
+            if go_bin:
+                pkgs = sorted({("./" + str(Path(d).parent) if str(Path(d).parent) != "." else ".")
+                               for d, _ in go_files if not Path(d).is_absolute()})
+                if pkgs:
+                    try:
+                        res = subprocess.run([go_bin, "vet", *pkgs], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                             capture_output=True, text=True, timeout=45)
+                        if res.returncode != 0:
+                            out = (res.stdout + res.stderr).strip()[:2000]
+                            failures.append(f"go vet failed:\n{out}")
+                        else:
+                            passed.append("go vet")
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                if (cwd / "lint" / "nocomments").is_dir():
+                    try:
+                        res = subprocess.run([go_bin, "run", "./lint/nocomments", "-base", "HEAD"], cwd=str(cwd),
+                                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                        if res.returncode != 0:
+                            out = (res.stdout + res.stderr).strip()[:2000]
+                            failures.append(f"lint/nocomments failed:\n{out}")
+                        else:
+                            passed.append("lint/nocomments")
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    untracked = self._git_untracked_files()
+                    allowed = ("//go:", "//nolint", "//export ", "//extern ", "//line ",
+                               "//lint:", "// +build", "//sys ", "//sysnb ")
+                    bad_comments: list[str] = []
+                    for d, p in go_files:
+                        if d not in untracked:
+                            continue
+                        try:
+                            for lno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                                st = line.strip()
+                                if (st.startswith("//") and not st.startswith(allowed)) or st.startswith("/*"):
+                                    bad_comments.append(f"{d}:{lno}: {st[:80]}")
+                                    if len(bad_comments) >= 15:
+                                        break
+                        except OSError:
+                            continue
+                    if bad_comments:
+                        failures.append("untracked Go comments found:\n" + "\n".join(bad_comments))
+                    elif any(d in untracked for d, _ in go_files):
+                        passed.append("untracked-nocomments")
+        py_files = [str(p) for _, p in existing if p.suffix == ".py"]
+        if py_files:
+            pyf = shutil.which("pyflakes")
+            if pyf:
+                try:
+                    res = subprocess.run([pyf, *py_files], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=20)
+                    if res.returncode != 0:
+                        out = (res.stdout + res.stderr).strip()[:2000]
+                        failures.append(f"pyflakes failed:\n{out}")
+                    else:
+                        passed.append("pyflakes")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return passed, failures
+
+    def _last_user_request(self) -> str:
+        for item in reversed(self.items):
+            if not isinstance(item, dict) or item.get("role") != "user":
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(str(p.get("text") or "") for p in content
+                                 if isinstance(p, dict) and p.get("type") in ("input_text", "text"))
+            else:
+                continue
+            st = text.strip()
+            if not st or st.startswith("[harness"):
+                continue
+            if "</context>" in st:
+                st = st.split("</context>", 1)[1].strip()
+            return st[:4000]
+        return ""
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
+        start_tools = self.meta["tool_calls"]
+        self._turn_edited = set()
+        verify_on = bool(self.cfg.get("verify_on_finish"))
+        baseline_dirty = self._git_dirty_files() if verify_on else set()
+        det_verify_rounds = 0
+        llm_verify_done = False
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
@@ -2557,6 +2731,75 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if verify_on:
+                    changed = (self._git_dirty_files() - baseline_dirty) | set(self._turn_edited)
+                    turn_tools = self.meta["tool_calls"] - start_tools
+                    det_passed: list[str] = []
+                    if changed and det_verify_rounds < 2:
+                        det_passed, det_failures = self._run_deterministic_checks(changed)
+                        if det_failures:
+                            det_verify_rounds += 1
+                            vid = f"verify_det_{self.meta['turn']}"
+                            msg = "\n".join(det_failures)
+                            self.observe("tool_start", call_id=vid, name="verify",
+                                         args={"description": "Deterministic checks", "files": sorted(changed)[:20]})
+                            self.journal("verify", layer="deterministic", ok=False, failures=det_failures)
+                            self.observe("tool_end", call_id=vid, name="verify",
+                                         args={"description": "Deterministic checks"}, result=f"DEFECTS:\n{msg}")
+                            self.append_note(
+                                "[harness verify: deterministic checks failed on your changed files. "
+                                "Fix these issues and reply concisely.]\n" + msg
+                            )
+                            self.save_transcript()
+                            self.save_meta()
+                            continue
+                    min_tools = int(self.cfg.get("verify_min_tools") or 8)
+                    if (not llm_verify_done and self.verifier_runner is not None
+                            and (changed or turn_tools >= min_tools)):
+                        llm_verify_done = True
+                        mode = "coding" if changed else "research"
+                        vid = f"verify_llm_{self.meta['turn']}"
+                        v_args = {"description": f"Independent {mode} verification", "mode": mode}
+                        self.observe("tool_start", call_id=vid, name="verify", args=v_args)
+                        stop_ev = threading.Event()
+                        with self._cancel_lock:
+                            if self._cancel.is_set():
+                                raise Cancelled()
+                            self._child_cancels.append(stop_ev.set)
+                        try:
+                            payload = {
+                                "mode": mode,
+                                "task": self._last_user_request(),
+                                "draft": reply[:10000],
+                                "changed": sorted(changed),
+                                "diff": self._git_diff_text(16000) if changed else "",
+                                "det_passed": det_passed,
+                            }
+                            v_ok, verdict, v_cost = self.verifier_runner(payload, stop_ev)
+                        finally:
+                            with self._cancel_lock:
+                                try:
+                                    self._child_cancels.remove(stop_ev.set)
+                                except ValueError:
+                                    pass
+                        if v_cost > 0:
+                            self.meta["cost_usd"] = round(float(self.meta.get("cost_usd") or 0.0) + v_cost, 6)
+                            self.meta["cost_known"] = True
+                        self.journal("verify", layer="subagent", mode=mode, ok=v_ok,
+                                     cost_usd=round(v_cost, 6), verdict=verdict[:2000])
+                        det_tag = f"checks={','.join(det_passed)} " if det_passed else ""
+                        cost_tag = f"cost=${v_cost:.4f}" if v_cost > 0 else "cost=$0"
+                        res_text = f"{'VERIFIED_OK' if v_ok else 'DEFECTS'} ({det_tag}{cost_tag})\n{verdict}"
+                        self.observe("tool_end", call_id=vid, name="verify", args=v_args, result=res_text)
+                        self.save_meta()
+                        if not v_ok and verdict.strip():
+                            self.append_note(
+                                "[harness verify: an independent read-only verifier flagged concrete issues. "
+                                "Check each item, fix any real defects, and return your final concise answer.]\n"
+                                + verdict[:4000]
+                            )
+                            self.save_transcript()
+                            continue
                 return ("replied" if interactive else "done"), reply
 
 

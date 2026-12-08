@@ -202,6 +202,7 @@ class Controller:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         self.agent.mcp_caller = self._call_mcp
         self.agent.subagent_runner = self._run_subagent
+        self.agent.verifier_runner = self._run_verifier
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
@@ -456,6 +457,8 @@ class Controller:
                 output, ok, status = ui.bash_parts(output)
             elif data["name"] == "edit_file":
                 ok = output.startswith(("edit_file: created ", "edit_file: updated "))
+            elif data["name"] == "verify":
+                ok = not output.startswith(("DEFECTS", "verify: "))
             elif data["name"] in ("read_file", "grep_files", "glob_files", "mcp_call", "subagent"):
                 ok = not output.startswith(f"{data['name']}: ")
             extra: dict[str, Any] = {}
@@ -1271,6 +1274,104 @@ class Controller:
         header = (f"[subagent model={child.cfg.get('model')} status={m.get('status')} "
                   f"turns={m.get('turn', 0)} tools={m.get('tool_calls', 0)}{cost} session={child_dir.name}]")
         return f"{header}\n{summary}"
+
+    def _run_verifier(self, payload: dict[str, Any], stop_ev: threading.Event) -> tuple[bool, str, float]:
+        parent_cfg = self.agent.cfg
+        target_model = str(parent_cfg.get("verify_model") or parent_cfg.get("model") or "")
+        mode = str(payload.get("mode") or "research")
+        if mode == "coding":
+            changed_list = "\n".join(f"- {p}" for p in (payload.get("changed") or [])[:40]) or "(none)"
+            det = ", ".join(payload.get("det_passed") or []) or "none"
+            prompt = (
+                "You are an independent read-only code verifier. Audit the changes below against the request.\n"
+                "Batch any read_file/grep_files spot checks in 1-2 parallel turns. Check ONLY for concrete defects:\n"
+                "1. Real bugs, race conditions, deadlocks, resource leaks, or broken edge cases.\n"
+                "2. Ungrounded or unnecessary edits to existing code (e.g. misdiagnosing a test bug as a prod bug).\n"
+                "3. Unintended changes to existing public APIs, metrics, or counters.\n"
+                "4. Missing required tests or repo rule violations (comments, formatting, unrelated edits).\n"
+                "Do NOT nitpick style or invent speculative issues. If no concrete defects exist, reply with ONLY:\n"
+                "VERIFIED_OK\n"
+                "Otherwise reply starting with `DEFECTS:` followed by a terse numbered list with exact `file:line`.\n\n"
+                f"## Original request\n{payload.get('task', '')}\n\n"
+                f"## Deterministic checks passed\n{det}\n\n"
+                f"## Changed / created files\n{changed_list}\n\n"
+                f"## Git diff (tracked files)\n```diff\n{payload.get('diff', '')}\n```\n\n"
+                f"## Agent draft summary\n{payload.get('draft', '')}\n"
+            )
+        else:
+            prompt = (
+                "You are an independent read-only research verifier. Audit the draft answer against the request.\n"
+                "Use 1-2 parallel read_file/grep_files turns to spot-check key `file:line` citations and config "
+                "wiring (such as deployed env/prod config). Check ONLY for concrete errors or major gaps:\n"
+                "1. Cited file:line references that do not exist or contradict the claim.\n"
+                "2. Arithmetic/bridge/percentage-point inconsistencies inside the reported tables or conclusions.\n"
+                "3. Major required deliverables missed or obvious deployed config/control checks omitted.\n"
+                "Do NOT nitpick phrasing. If the answer is accurate, grounded, and complete, reply with ONLY:\n"
+                "VERIFIED_OK\n"
+                "Otherwise reply starting with `DEFECTS:` followed by a terse numbered list of concrete issues.\n\n"
+                f"## Original request\n{payload.get('task', '')}\n\n"
+                f"## Draft answer\n{payload.get('draft', '')}\n"
+            )
+        overrides: dict[str, Any] = {
+            "provider": parent_cfg.get("provider"),
+            "api_base": parent_cfg.get("api_base"),
+            "api_key_env": parent_cfg.get("api_key_env"),
+            "auth": parent_cfg.get("auth"),
+            "model": target_model,
+            "reasoning_effort": "medium",
+            "max_turns": 5,
+            "wrap_up_on_max_turns": True,
+            "enable_read_tools": True,
+            "enable_edit_tool": False,
+            "enable_mcp_tool": False,
+            "enable_subagent_tool": False,
+            "verify_on_finish": False,
+            "inline_status_line": True,
+            "tool_output_max_chars": 12000,
+            "bash_deny_patterns": list(parent_cfg.get("bash_deny_patterns") or []),
+            "project_instructions": False,
+            "model_pricing": dict(parent_cfg.get("model_pricing") or {}),
+        }
+        route = session.service_route(target_model, parent_cfg)
+        if route:
+            overrides.update(route)
+        child_dir = session.create(self.cwd, interactive=False,
+                                   overrides={k: v for k, v in overrides.items() if v is not None})
+        (child_dir / "task.md").write_text(
+            "[Subagent constraint: strict read-only verification audit; do not modify any files.]\n\n"
+            + prompt + "\n",
+            encoding="utf-8",
+        )
+        child = Agent(child_dir)
+        child.log_to_stderr = False
+        done = threading.Event()
+
+        def watch_stop() -> None:
+            while not done.is_set():
+                if stop_ev.wait(0.05):
+                    child.cancel()
+                    return
+
+        watcher = threading.Thread(target=watch_stop, name="freehand-verifier-cancel", daemon=True)
+        watcher.start()
+        try:
+            child.run()
+        finally:
+            done.set()
+            watcher.join(1)
+        m = child.meta
+        v_cost = float(m.get("cost_usd") or 0.0) if m.get("cost_known") else 0.0
+        summary = str(m.get("finish_summary") or "").strip()
+        if not summary or summary.startswith("max_turns="):
+            summary = self._last_assistant_text(child.items)
+        if m.get("status") == "error" or not summary:
+            return True, f"verifier skipped ({m.get('status')}: {summary[:160]})", v_cost
+        has_defects = "DEFECTS:" in summary.upper()
+        if not has_defects and "VERIFIED_OK" in summary.upper():
+            return True, "VERIFIED_OK", v_cost
+        if not has_defects:
+            return True, summary[:1000], v_cost
+        return False, summary, v_cost
 
     def configure(self, key: str, value: Any, *, persist_global: bool = True) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model

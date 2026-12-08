@@ -624,3 +624,75 @@ for line in sys.stdin:
         srv.close()
 
 
+def test_v4_deterministic_check_and_verifier_defect_fix_loop(tmp_path):
+    # Turn 0: edit app.py with an unused import (pyflakes should fail deterministically).
+    # Turn 1: main tries to finish -> Layer 1 catches pyflakes -> feeds error back (0 LLM verifier calls yet).
+    # Turn 2: main removes unused import.
+    # Turn 3: main finishes -> Layer 1 passes -> Layer 2 verifier runs on verify-model & returns DEFECTS.
+    # Turn 4 (verifier): returns DEFECTS.
+    # Turn 5 (main): fixes x = 2.
+    # Turn 6 (main): finishes -> Layer 1 passes, llm_verify_done prevents loop -> end_turn.
+    srv = FakeResponses([
+        [call("edit_file", 1, path="app.py", new_text="import os\nx = 1\n", description="Write app.py")],
+        [say("Draft 1")],
+        [call("edit_file", 2, path="app.py", old_text="import os\nx = 1\n", new_text="x = 1\n",
+              description="Remove unused import")],
+        [say("Draft 2")],
+        [say("DEFECTS:\n1. app.py:1 x should be 2")],
+        [call("edit_file", 3, path="app.py", old_text="x = 1\n", new_text="x = 2\n", description="Fix x=2")],
+        [say("All fixed")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--verify", "--verify-model", "verifier-x"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "create app.py"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        assert (tmp_path / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+        # Verify the verifier ran on the configured verify-model with read-only tools (no edit_file).
+        ver_req = srv.requests[4]
+        assert ver_req["model"] == "verifier-x"
+        ver_tools = [t["name"] for t in ver_req["tools"]]
+        assert "read_file" in ver_tools and "edit_file" not in ver_tools
+        # Verify ACP emitted think tool_call events for verification.
+        ver_starts = [u for u in updates(peer, "tool_call") if u.get("kind") == "think"]
+        assert len(ver_starts) >= 2
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_v4_verifier_skips_trivial_turns_and_passes_through_verified_ok(tmp_path):
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    srv = FakeResponses([
+        # Prompt 1 (trivial: 1 read_file < verify_min_tools=3): verifier MUST NOT run.
+        [call("read_file", 1, path="a.txt", description="Read a")],
+        [say("Alpha")],
+        # Prompt 2 (substantive: 3 read_file calls >= verify_min_tools=3): verifier runs once & returns VERIFIED_OK.
+        [
+            call("read_file", 2, path="a.txt", description="Read 1"),
+            call("read_file", 3, path="a.txt", description="Read 2"),
+            call("read_file", 4, path="a.txt", description="Read 3"),
+        ],
+        [say("Deep report")],
+        [say("VERIFIED_OK")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--verify", "--verify-min-tools", "3"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        rid1 = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "quick"}]})
+        assert peer.response(rid1)["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 2
+
+        rid2 = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "deep"}]})
+        assert peer.response(rid2)["result"]["stopReason"] == "end_turn"
+        # Prompt 2 used 2 main calls + 1 verifier call = 5 total (no extra main turn after VERIFIED_OK!).
+        assert len(srv.requests) == 5
+    finally:
+        peer.close()
+        srv.close()
+
+

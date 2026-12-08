@@ -82,11 +82,10 @@ def _tools_note(cfg: dict[str, Any]) -> str:
         )
     if not extras:
         return ""
-    return (
-        "\n## Parallel tools & ergonomics\n\n"
-        "Multiple independent tool calls in one turn run concurrently (up to 8 at once); batch 4-8 independent "
-        "reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 per turn. Pass `cwd` to "
-        "`bash` instead of prefixing `cd ... &&`. Prefer " + "; ".join(extras) + ".\n"
+    verify_note = (
+        "\nWork efficiently in minimal turns without redundant re-runs or ad-hoc lint scripts; an automatic "
+        "post-turn verifier checks formatting, linters, diff correctness, and citations before handoff.\n"
+    ) if cfg.get("verify_on_finish") else (
         "\n## Verification discipline\n\n"
         "- Never claim or patch a bug in existing code until you reproduce it on unmodified source and rule out "
         "bugs in your own test or probe first.\n"
@@ -95,6 +94,12 @@ def _tools_note(cfg: dict[str, Any]) -> str:
         "- On production or system root-cause investigations, inspect deployed config/env wiring and check a clean "
         "control slice alongside your primary breakdown.\n"
     )
+    return (
+        "\n## Parallel tools & ergonomics\n\n"
+        "Multiple independent tool calls in one turn run concurrently (up to 8 at once); batch 4-8 independent "
+        "reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 per turn. Pass `cwd` to "
+        "`bash` instead of prefixing `cd ... &&`. Prefer " + "; ".join(extras) + ".\n" + verify_note
+    )
 
 
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
@@ -102,6 +107,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "enable_edit_tool", "enable_read_tools", "enable_mcp_tool", "enable_subagent_tool",
                  "parallel_tool_execution", "inline_status_line", "tool_output_max_chars",
+                 "verify_on_finish", "verify_model", "verify_min_tools",
                  "bash_deny_patterns", "cache_aware_compaction",
                  "compaction_hint_ratio", "model_pricing", "acp_models", "acp_mode", "trusted_roots",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
