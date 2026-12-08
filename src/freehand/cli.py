@@ -585,7 +585,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
                                       overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
-        trusted = session.trust(cwd) is True
+        trust_state = session.trust(cwd)
+        trusted = trust_state is True or (
+            trust_state is None and bool(overrides.get("trust_cwd") or os.environ.get("FREEHAND_TRUST_CWD") == "1")
+        )
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
@@ -613,7 +616,9 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
+                 "--models", "--acp-mode", "--deny-pattern", "--tool-output-max-chars",
+                 "--verify-model", "--verify-min-tools"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -907,12 +912,46 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _session_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {
+        k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
+                          ("provider", args.provider), ("api_base", args.api_base),
+                          ("api_key_env", args.api_key_env), ("acp_models", args.acp_models),
+                          ("acp_mode", args.acp_mode)) if v
+    }
+    if args.edit_tool or args.coding_tools or os.environ.get("FREEHAND_EDIT_TOOL") == "1":
+        overrides["enable_edit_tool"] = True
+    if args.coding_tools or os.environ.get("FREEHAND_READ_TOOLS") == "1":
+        overrides["enable_read_tools"] = True
+    if args.mcp_tool or os.environ.get("FREEHAND_MCP_TOOL") == "1":
+        overrides["enable_mcp_tool"] = True
+    if args.subagent_tool or os.environ.get("FREEHAND_SUBAGENT_TOOL") == "1":
+        overrides["enable_subagent_tool"] = True
+    if args.inline_status or os.environ.get("FREEHAND_INLINE_STATUS") == "1":
+        overrides["inline_status_line"] = True
+    if args.auto_compact or os.environ.get("FREEHAND_AUTO_COMPACT") == "1":
+        overrides["compaction"] = {"enabled": True}
+    if args.tool_output_max_chars:
+        overrides["tool_output_max_chars"] = int(args.tool_output_max_chars)
+    if args.verify or os.environ.get("FREEHAND_VERIFY") == "1":
+        overrides["verify_on_finish"] = True
+    verify_model = args.verify_model or os.environ.get("FREEHAND_VERIFY_MODEL")
+    if verify_model:
+        overrides["verify_model"] = verify_model
+    if args.verify_min_tools:
+        overrides["verify_min_tools"] = int(args.verify_min_tools)
+    if args.trust_cwd or os.environ.get("FREEHAND_TRUST_CWD") == "1":
+        overrides["trust_cwd"] = True
+    if args.cache_aware_compaction or os.environ.get("FREEHAND_CACHE_AWARE_COMPACTION") == "1":
+        overrides["cache_aware_compaction"] = True
+    if args.deny_patterns:
+        overrides["bash_deny_patterns"] = list(args.deny_patterns)
+    return overrides
+
+
 def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
-                                  ("provider", args.provider), ("api_base", args.api_base),
-                                  ("api_key_env", args.api_key_env)) if v}
-    return acp.run(overrides)
+    return acp.run(_session_overrides(args))
 
 
 def cmd_web(args: argparse.Namespace) -> int:
@@ -1198,6 +1237,37 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--models", dest="acp_models",
+                        help="comma-separated model slugs (or slug=Label) advertised to ACP clients")
+    parser.add_argument("--acp-mode", dest="acp_mode",
+                        choices=["full-access", "auto-accept-edits", "approval-required"],
+                        help="initial ACP permission mode (default: full-access)")
+    parser.add_argument("--edit-tool", dest="edit_tool", action="store_true",
+                        help="enable the structured edit_file tool alongside bash (emits native ACP diffs)")
+    parser.add_argument("--coding-tools", dest="coding_tools", action="store_true",
+                        help="enable read_file, grep_files, and edit_file alongside bash")
+    parser.add_argument("--mcp-tool", dest="mcp_tool", action="store_true",
+                        help="expose native mcp_call tool when MCP servers are attached")
+    parser.add_argument("--subagent-tool", dest="subagent_tool", action="store_true",
+                        help="enable lightweight parallel fan-out subagent tool")
+    parser.add_argument("--inline-status", dest="inline_status", action="store_true",
+                        help="append turn status line to the last tool result instead of injecting a user message")
+    parser.add_argument("--auto-compact", dest="auto_compact", action="store_true",
+                        help="enable rolling context compaction as an overflow/threshold safety net")
+    parser.add_argument("--tool-output-max-chars", dest="tool_output_max_chars", type=int,
+                        help="cap inline tool output characters (full output stays saved on disk)")
+    parser.add_argument("--verify", dest="verify", action="store_true",
+                        help="run deterministic lint/vet checks + one-shot read-only verifier before finishing")
+    parser.add_argument("--verify-model", dest="verify_model",
+                        help="optional model override for the independent post-turn verifier")
+    parser.add_argument("--verify-min-tools", dest="verify_min_tools", type=int,
+                        help="minimum tool calls in a read-only turn before triggering the LLM verifier (default 8)")
+    parser.add_argument("--trust-cwd", dest="trust_cwd", action="store_true",
+                        help="load project AGENTS.md and skills from cwd unless explicitly untrusted")
+    parser.add_argument("--deny-pattern", dest="deny_patterns", action="append", default=[],
+                        help="repeatable regex blocked before bash execution (hard policy fence)")
+    parser.add_argument("--cache-aware-compaction", dest="cache_aware_compaction", action="store_true",
+                        help="preserve early cached turns and hint compaction only above context threshold")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1320,9 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
-                                    ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
+    overrides = _session_overrides(args)
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

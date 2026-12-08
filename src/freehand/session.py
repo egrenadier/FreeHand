@@ -43,10 +43,73 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
+CACHE_COMPACTION_NOTE = ("\n## Prompt cache & context management\n\n"
+                         "Keep earlier turns in transcript.json unmodified while context is well below the window so "
+                         "prefix caching stays warm. Compact transcript.json only when context grows large or the "
+                         "harness status line flags high context.\n")
+
+
+def _enabled_tool_names(cfg: dict[str, Any]) -> list[str]:
+    names = ["bash"]
+    if cfg.get("enable_read_tools"):
+        names.extend(["read_file", "grep_files", "glob_files"])
+    if cfg.get("enable_edit_tool"):
+        names.append("edit_file")
+    if cfg.get("enable_mcp_tool"):
+        names.append("mcp_call")
+    if cfg.get("enable_subagent_tool"):
+        names.append("subagent")
+    return names
+
+
+def _tools_note(cfg: dict[str, Any]) -> str:
+    extras: list[str] = []
+    if cfg.get("enable_read_tools"):
+        extras.append(
+            "`read_file` (up to 1000 lines/call, default 400; use instead of `bash cat/sed/nl`), "
+            "`grep_files` (`glob`, `exclude_glob` like `*_test.go`, `ignore_case`, `context_lines`, `files_only`; "
+            "use instead of `bash rg/grep`), and `glob_files` (fast file listing with line counts; use instead of "
+            "`bash ls/find/wc`)"
+        )
+    if cfg.get("enable_edit_tool"):
+        extras.append("`edit_file` for exact edits and new files (omit `old_text` or pass `''` to create)")
+    if cfg.get("enable_mcp_tool"):
+        extras.append("`mcp_call` for direct JSON MCP calls (up to 3 concurrent calls per server)")
+    if cfg.get("enable_subagent_tool"):
+        extras.append(
+            "`subagent` to fan out independent multi-package research or run an independent read-only verification "
+            "pass (optionally with `model` or `reasoning_effort` override)"
+        )
+    if not extras:
+        return ""
+    verify_note = (
+        "\nWork efficiently in minimal turns without redundant re-runs or ad-hoc lint scripts; an automatic "
+        "post-turn verifier checks formatting, linters, diff correctness, and citations before handoff.\n"
+    ) if cfg.get("verify_on_finish") else (
+        "\n## Verification discipline\n\n"
+        "- Never claim or patch a bug in existing code until you reproduce it on unmodified source and rule out "
+        "bugs in your own test or probe first.\n"
+        "- Preserve existing metric, counter, and API semantics unless explicitly asked to change them; include "
+        "untracked new files when running diff-based linters (e.g. `git add -N` or explicit file paths).\n"
+        "- On production or system root-cause investigations, inspect deployed config/env wiring and check a clean "
+        "control slice alongside your primary breakdown.\n"
+    )
+    return (
+        "\n## Parallel tools & ergonomics\n\n"
+        "Multiple independent tool calls in one turn run concurrently (up to 8 at once); batch 4-8 independent "
+        "reads, searches, queries, or subagents in a single turn instead of dribbling 1-2 per turn. Pass `cwd` to "
+        "`bash` instead of prefixing `cd ... &&`. Prefer " + "; ".join(extras) + ".\n" + verify_note
+    )
+
+
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question",
+                 "next_question", "enable_edit_tool", "enable_read_tools", "enable_mcp_tool", "enable_subagent_tool",
+                 "parallel_tool_execution", "inline_status_line", "tool_output_max_chars",
+                 "verify_on_finish", "verify_model", "verify_min_tools",
+                 "bash_deny_patterns", "cache_aware_compaction",
+                 "compaction_hint_ratio", "model_pricing", "acp_models", "acp_mode", "trusted_roots",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -59,6 +122,12 @@ SERVICES: dict[str, dict[str, Any]] = {
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
+    "openuncensored": {"label": "OpenUncensored", "provider": providers.CHAT, "api_key_env": "OPENUNCENSORED_API_KEY",
+                       "api_base": "https://api.openuncensored.com/v1",
+                       "model": "deepseek-v4.1-flash-1017-uncensored"},
+    "venice": {"label": "Venice AI (ZDR)", "provider": providers.CHAT, "api_key_env": "VENICE_API_KEY",
+               "api_base": "https://api.venice.ai/api/v1",
+               "model": "deepseek-v4-1-flash-uncensored"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
                "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
                "model": "gemini-4-neon"},
@@ -140,7 +209,20 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "MiniMax-M3": 1000000, "MiniMax-M3.1-Flash": 1048576, "minimax-m3": 1000000,
                    "minimax-m3.1-flash": 1048576, "mistral-large-4": 1048576, "mistral-large-4-0": 1048576,
                    "devstral-2512": 262144, "gpt-oss-120b": 131072,
-                   "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000}
+                   "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000,
+                   # OpenUncensored abliterated builds (Dec 2026)
+                   "deepseek-v4.1-flash-1017-uncensored": 1048576,
+                   "deepseek-v4.1-flash-1017-uncensored-thinking": 1048576,
+                   "deepseek-v4.1-flash-uncensored": 1048576,
+                   "deepseek-v4.1-flash-uncensored-thinking": 1048576,
+                   "deepseek-v4.1-flash-1017-heretic": 1048576,
+                   "deepseek-v4.1-flash-1017-heretic-thinking": 1048576,
+                   "glm-5.3-flash-uncensored": 1048576, "glm-5.3-uncensored": 1048576,
+                   "kimi-k3.1-pro-uncensored": 1048576, "ergo-uncensored": 1048576,
+                   "inkling-2-small-uncensored": 262144, "inkling-2-mini-uncensored": 1048576,
+                   "qwen3.8-27b-uncensored-fast": 1048576, "qwen3.8-27b-uncensored": 1048576,
+                   "qwen4-35b-a3b-uncensored": 262144,
+                   "deepseek-v4-1-flash-uncensored": 1048576}
 MODELS_TTL_S = 24 * 3600
 
 
@@ -357,6 +439,29 @@ def service_settings(service: str, places: dict[str, str] | None = None, model: 
         base = base.replace("{" + place + "}", value)
     return {"api_base": base, **{k: preset[k] for k in ("api_key_env", "model", "auth") if k in preset},
             **({"model": model} if model else {})}
+
+
+def service_route(model: str, current_cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Resolve `<service>/<model>` slugs against built-in SERVICES when not using OpenRouter/gateway."""
+    if "/" not in model:
+        return None
+    cur_base = str((current_cfg or {}).get("api_base") or "").lower()
+    if "openrouter.ai" in cur_base:
+        return None
+    prefix, slug = model.split("/", 1)
+    spec = SERVICES.get(prefix)
+    if not spec or not slug or "{" in str(spec.get("api_base") or ""):
+        return None
+    prov = providers.get(spec["provider"])
+    out: dict[str, Any] = {
+        "provider": spec["provider"],
+        "model": slug,
+        "api_key_env": spec.get("api_key_env") or prov.api_key_env,
+        "api_base": spec.get("api_base") or prov.api_base,
+    }
+    if spec.get("auth"):
+        out["auth"] = spec["auth"]
+    return out
 
 
 def service_of(provider: str, api_base: str) -> str | None:
@@ -578,15 +683,23 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
-    prompt = PROMPT.read_text(encoding="utf-8")
-    prompt += DISPLAY_NOTE if web else ""
-    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
+    prompt = PROMPT.read_text(encoding="utf-8")
+    enabled_tools = _enabled_tool_names(config)
+    if len(enabled_tools) > 1:
+        prompt = prompt.replace("Tool: bash.", "Tools: " + ", ".join(enabled_tools) + ".", 1)
+    prompt += DISPLAY_NOTE if web else ""
+    prompt += _tools_note(config)
+    prompt += CACHE_COMPACTION_NOTE if config.get("cache_aware_compaction") else ""
+    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
     trusted_in = Path(worktree["project"]) if worktree else cwd
-    config.setdefault("project_instructions", trust(trusted_in) is True if project else False)
+    trust_state = trust(trusted_in) if project else False
+    if trust_state is None and project and (config.get("trust_cwd") or os.environ.get("FREEHAND_TRUST_CWD") == "1"):
+        trust_state = True
+    config.setdefault("project_instructions", trust_state is True if project else False)
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
@@ -941,17 +1054,62 @@ def git_root(cwd: Path) -> Path | None:
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
 
 
+def git_common_root(cwd: Path) -> Path | None:
+    """Main repository root for a git worktree, or None when *cwd* is not in a linked worktree."""
+    try:
+        out = subprocess.run([*GIT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             cwd=cwd, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    common = Path(out.stdout.strip()).resolve()
+    parent = common.parent if common.name == ".git" else common
+    top = git_root(cwd)
+    return parent if top is None or parent != top.resolve() else None
+
+
+def _trusted_roots(settings: dict[str, Any]) -> list[Path]:
+    raw: list[str] = []
+    cfg_roots = settings.get("trusted_roots")
+    if isinstance(cfg_roots, list):
+        raw.extend(str(p) for p in cfg_roots if isinstance(p, str) and p.strip())
+    env_roots = os.environ.get("FREEHAND_TRUSTED_ROOTS", "").strip()
+    if env_roots:
+        raw.extend(p.strip() for p in env_roots.split(os.pathsep) if p.strip())
+    roots: list[Path] = []
+    for item in raw:
+        try:
+            roots.append(Path(item).expanduser().resolve())
+        except OSError:
+            pass
+    return roots
+
+
 def project_key(cwd: Path) -> str:
     """What a trust decision is recorded for: the repository a folder is in, or the folder itself."""
     return str(git_root(cwd.resolve()) or cwd.resolve())
 
 
 def trust(cwd: Path) -> bool | None:
-    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
-    projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
-    # a value edited by hand into something else is asked about again, rather than stopping every session
-    return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
+    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None.
+    Linked git worktrees inherit trust from their main repository; paths under trusted_roots inherit True."""
+    settings = load_settings()
+    projects = settings.get("projects")
+    resolved = cwd.resolve()
+    if isinstance(projects, dict):
+        level = projects.get(project_key(resolved))
+        if isinstance(level, str) and level in ("trusted", "untrusted"):
+            return level == "trusted"
+        common = git_common_root(resolved)
+        if common is not None:
+            parent_level = projects.get(str(common))
+            if isinstance(parent_level, str) and parent_level in ("trusted", "untrusted"):
+                return parent_level == "trusted"
+    for root in _trusted_roots(settings):
+        if resolved == root or root in resolved.parents:
+            return True
+    return None
 
 
 def set_trust(cwd: Path, trusted: bool) -> None:

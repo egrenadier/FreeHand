@@ -200,6 +200,9 @@ class Controller:
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
+        self.agent.mcp_caller = self._call_mcp
+        self.agent.subagent_runner = self._run_subagent
+        self.agent.verifier_runner = self._run_verifier
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
@@ -235,6 +238,9 @@ class Controller:
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
+        self._mcp_sems: dict[str, threading.BoundedSemaphore] = {}
+        self._mcp_locks_guard = threading.Lock()
+        self._sync_mcp_names()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -438,7 +444,9 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self._turn_tools += 1
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            cid = data.get("call_id")
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       **({"call_id": cid} if cid else {})})
             if data["name"] == "bash":
                 self.follow_output()
         elif kind == "tool_end":
@@ -447,11 +455,27 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            elif data["name"] == "edit_file":
+                ok = output.startswith(("edit_file: created ", "edit_file: updated "))
+            elif data["name"] == "verify":
+                ok = not output.startswith(("DEFECTS", "verify: "))
+            elif data["name"] in ("read_file", "grep_files", "glob_files", "mcp_call", "subagent"):
+                ok = not output.startswith(f"{data['name']}: ")
+            extra: dict[str, Any] = {}
+            if data.get("diff"):
+                extra["diff"] = data["diff"]
+            if data.get("call_id"):
+                extra["call_id"] = data["call_id"]
+            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status,
+                       **extra})
+        elif kind == "usage":
+            self.emit({"type": "usage", **data})
         elif kind == "compaction_start":
-            self.emit({"type": kind})
+            self.emit({"type": kind, "tokens_before": data.get("tokens_before"), "reason": data.get("reason")})
         elif kind in ("compaction", "compaction_failed"):
-            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+            self.emit({"type": "compaction", "kind": kind, "note": ui.compaction_note(data),
+                       "tokens_before": data.get("tokens_before"),
+                       "estimated_tokens_after": data.get("estimated_tokens_after"), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -1085,7 +1109,271 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
+    def _sync_mcp_names(self) -> None:
+        from freehand import acp_mcp
+        try:
+            known = acp_mcp.servers(session.load_settings(), self.dir)
+            self.agent.mcp_server_names = [n for n, s in known.items() if not s.get("_acp_removed")]
+        except Exception:  # noqa: BLE001
+            self.agent.mcp_server_names = []
+
+    def _mcp_server_sem(self, server: str) -> threading.BoundedSemaphore:
+        with self._mcp_locks_guard:
+            sem = self._mcp_sems.get(server)
+            if sem is None:
+                env_n = os.environ.get("FREEHAND_MCP_CONCURRENCY")
+                cap = max(1, min(8, int(env_n))) if env_n and env_n.isdigit() else 3
+                sem = threading.BoundedSemaphore(cap)
+                self._mcp_sems[server] = sem
+            return sem
+
+    @staticmethod
+    def _format_mcp_text(text: str) -> str:
+        s = text.strip()
+        if not s.startswith("{") or not s.endswith("}"):
+            return text
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return text
+        if not isinstance(obj, dict):
+            return text
+        cols = obj.get("columns")
+        rows = obj.get("rows")
+        if not (isinstance(cols, list) and isinstance(rows, list) and cols and all(isinstance(c, str) for c in cols)):
+            return text
+        if not all(isinstance(r, list) for r in rows):
+            return text
+        allowed_extra = {"columns", "rows", "rows_before_limit_at_least", "statistics", "meta"}
+        if set(obj) - allowed_extra:
+            return text
+        out_lines = ["\t".join(cols)]
+        for r in rows:
+            cells = []
+            for v in r:
+                if v is None:
+                    cells.append("NULL")
+                elif isinstance(v, (dict, list)):
+                    cells.append(json.dumps(v, ensure_ascii=False))
+                else:
+                    cells.append(str(v).replace("\t", " ").replace("\n", " "))
+            out_lines.append("\t".join(cells))
+        if obj.get("rows_before_limit_at_least") is not None:
+            out_lines.append(f"[rows={len(rows)}, total_before_limit={obj['rows_before_limit_at_least']}]")
+        return "\n".join(out_lines)
+
+    def _call_mcp(self, server: str, tool: str, arguments: dict[str, Any]) -> str:
+        from freehand import acp_mcp, mcp
+        try:
+            known = acp_mcp.servers(session.load_settings(), self.dir)
+        except mcp.McpError as exc:
+            return f"mcp_call: {exc}"
+        spec = known.get(server)
+        if not spec or spec.get("_acp_removed"):
+            avail = ", ".join(n for n, s in known.items() if not s.get("_acp_removed")) or "none"
+            return f"mcp_call: unknown MCP server {server!r} (available: {avail})"
+        sem = self._mcp_server_sem(server)
+        while not sem.acquire(timeout=0.05):
+            self.agent._check_cancel()
+        try:
+            with mcp.open_client(server, spec, timeout=120.0) as client:
+                if tool == "__list__":
+                    tools = client.tools()
+                    if not tools:
+                        return f"{server}: no tools"
+                    lines = [f"- {t['name']}: {str(t.get('description') or '').strip().splitlines()[0][:140]}"
+                             if str(t.get("description") or "").strip() else f"- {t['name']}" for t in tools]
+                    return "\n".join(lines)
+                res = client.call(tool, arguments)
+                text = mcp.result_text(res)
+                if res.get("isError"):
+                    return f"mcp_call: error from {server}/{tool}: {text}"
+                return self._format_mcp_text(text)
+        except mcp.McpError as exc:
+            return f"mcp_call: {server}/{tool}: {exc}"
+        finally:
+            sem.release()
+
+    @staticmethod
+    def _last_assistant_text(items: list[dict[str, Any]]) -> str:
+        for item in reversed(items):
+            if not isinstance(item, dict) or item.get("role") != "assistant":
+                continue
+            content = item.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [str(p.get("text") or "").strip() for p in content
+                         if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                         and str(p.get("text") or "").strip()]
+                if parts:
+                    return "\n".join(parts)
+        return ""
+
+    def _run_subagent(self, task: str, model: str | None, max_turns: int, read_only: bool,
+                      stop_ev: threading.Event, *, effort: str | None = None) -> str:
+        parent_cfg = self.agent.cfg
+        target_model = model or str(parent_cfg.get("model") or "")
+        overrides: dict[str, Any] = {
+            "provider": parent_cfg.get("provider"),
+            "api_base": parent_cfg.get("api_base"),
+            "api_key_env": parent_cfg.get("api_key_env"),
+            "auth": parent_cfg.get("auth"),
+            "model": target_model,
+            "reasoning_effort": effort or parent_cfg.get("reasoning_effort"),
+            "max_turns": max_turns,
+            "wrap_up_on_max_turns": True,
+            "enable_read_tools": bool(parent_cfg.get("enable_read_tools")),
+            "enable_edit_tool": False if read_only else bool(parent_cfg.get("enable_edit_tool")),
+            "enable_mcp_tool": bool(parent_cfg.get("enable_mcp_tool")),
+            "enable_subagent_tool": False,
+            "inline_status_line": bool(parent_cfg.get("inline_status_line")),
+            "tool_output_max_chars": parent_cfg.get("tool_output_max_chars"),
+            "bash_deny_patterns": list(parent_cfg.get("bash_deny_patterns") or []),
+            "project_instructions": bool(parent_cfg.get("project_instructions")),
+            "model_pricing": dict(parent_cfg.get("model_pricing") or {}),
+            "cache_aware_compaction": bool(parent_cfg.get("cache_aware_compaction")),
+        }
+        route = session.service_route(target_model, parent_cfg)
+        if route:
+            overrides.update(route)
+        child_dir = session.create(self.cwd, interactive=False,
+                                   overrides={k: v for k, v in overrides.items() if v is not None})
+        ro_note = ("[Subagent constraint: read-only investigation; do not modify files or run state-mutating "
+                   "commands.]\n\n") if read_only else ""
+        (child_dir / "task.md").write_text(
+            session.context_block(self.cwd, project=bool(parent_cfg.get("project_instructions")))
+            + ro_note + task + "\n",
+            encoding="utf-8",
+        )
+        child = Agent(child_dir)
+        child.log_to_stderr = False
+        child.mcp_caller = self._call_mcp
+        child.mcp_server_names = list(self.agent.mcp_server_names)
+        done = threading.Event()
+
+        def watch_stop() -> None:
+            while not done.is_set():
+                if stop_ev.wait(0.05):
+                    child.cancel()
+                    return
+
+        watcher = threading.Thread(target=watch_stop, name="freehand-subagent-cancel", daemon=True)
+        watcher.start()
+        try:
+            child.run()
+        finally:
+            done.set()
+            watcher.join(1)
+        m = child.meta
+        summary = str(m.get("finish_summary") or "").strip()
+        if not summary or summary.startswith("max_turns="):
+            fallback = self._last_assistant_text(child.items)
+            summary = fallback or f"(no summary; transcript at {child_dir / 'transcript.json'})"
+        cost = f" cost=${m.get('cost_usd', 0):.4f}" if m.get("cost_known") else ""
+        header = (f"[subagent model={child.cfg.get('model')} status={m.get('status')} "
+                  f"turns={m.get('turn', 0)} tools={m.get('tool_calls', 0)}{cost} session={child_dir.name}]")
+        return f"{header}\n{summary}"
+
+    def _run_verifier(self, payload: dict[str, Any], stop_ev: threading.Event) -> tuple[bool, str, float]:
+        parent_cfg = self.agent.cfg
+        target_model = str(parent_cfg.get("verify_model") or parent_cfg.get("model") or "")
+        mode = str(payload.get("mode") or "research")
+        if mode == "coding":
+            changed_list = "\n".join(f"- {p}" for p in (payload.get("changed") or [])[:40]) or "(none)"
+            det = ", ".join(payload.get("det_passed") or []) or "none"
+            prompt = (
+                "You are an independent read-only code verifier. Audit the changes below against the request.\n"
+                "Batch any read_file/grep_files spot checks in 1-2 parallel turns. Check ONLY for concrete defects:\n"
+                "1. Real bugs, race conditions, deadlocks, resource leaks, or broken edge cases.\n"
+                "2. Ungrounded or unnecessary edits to existing code (e.g. misdiagnosing a test bug as a prod bug).\n"
+                "3. Unintended changes to existing public APIs, metrics, or counters.\n"
+                "4. Missing required tests or repo rule violations (comments, formatting, unrelated edits).\n"
+                "Do NOT nitpick style or invent speculative issues. If no concrete defects exist, reply with ONLY:\n"
+                "VERIFIED_OK\n"
+                "Otherwise reply starting with `DEFECTS:` followed by a terse numbered list with exact `file:line`.\n\n"
+                f"## Original request\n{payload.get('task', '')}\n\n"
+                f"## Deterministic checks passed\n{det}\n\n"
+                f"## Changed / created files\n{changed_list}\n\n"
+                f"## Git diff (tracked files)\n```diff\n{payload.get('diff', '')}\n```\n\n"
+                f"## Agent draft summary\n{payload.get('draft', '')}\n"
+            )
+        else:
+            prompt = (
+                "You are an independent read-only research verifier. Audit the draft answer against the request.\n"
+                "Use 1-2 parallel read_file/grep_files turns to spot-check key `file:line` citations and config "
+                "wiring (such as deployed env/prod config). Check ONLY for concrete errors or major gaps:\n"
+                "1. Cited file:line references that do not exist or contradict the claim.\n"
+                "2. Arithmetic/bridge/percentage-point inconsistencies inside the reported tables or conclusions.\n"
+                "3. Major required deliverables missed or obvious deployed config/control checks omitted.\n"
+                "Do NOT nitpick phrasing. If the answer is accurate, grounded, and complete, reply with ONLY:\n"
+                "VERIFIED_OK\n"
+                "Otherwise reply starting with `DEFECTS:` followed by a terse numbered list of concrete issues.\n\n"
+                f"## Original request\n{payload.get('task', '')}\n\n"
+                f"## Draft answer\n{payload.get('draft', '')}\n"
+            )
+        overrides: dict[str, Any] = {
+            "provider": parent_cfg.get("provider"),
+            "api_base": parent_cfg.get("api_base"),
+            "api_key_env": parent_cfg.get("api_key_env"),
+            "auth": parent_cfg.get("auth"),
+            "model": target_model,
+            "reasoning_effort": "medium",
+            "max_turns": 5,
+            "wrap_up_on_max_turns": True,
+            "enable_read_tools": True,
+            "enable_edit_tool": False,
+            "enable_mcp_tool": False,
+            "enable_subagent_tool": False,
+            "verify_on_finish": False,
+            "inline_status_line": True,
+            "tool_output_max_chars": 12000,
+            "bash_deny_patterns": list(parent_cfg.get("bash_deny_patterns") or []),
+            "project_instructions": False,
+            "model_pricing": dict(parent_cfg.get("model_pricing") or {}),
+        }
+        route = session.service_route(target_model, parent_cfg)
+        if route:
+            overrides.update(route)
+        child_dir = session.create(self.cwd, interactive=False,
+                                   overrides={k: v for k, v in overrides.items() if v is not None})
+        (child_dir / "task.md").write_text(
+            "[Subagent constraint: strict read-only verification audit; do not modify any files.]\n\n"
+            + prompt + "\n",
+            encoding="utf-8",
+        )
+        child = Agent(child_dir)
+        child.log_to_stderr = False
+        done = threading.Event()
+
+        def watch_stop() -> None:
+            while not done.is_set():
+                if stop_ev.wait(0.05):
+                    child.cancel()
+                    return
+
+        watcher = threading.Thread(target=watch_stop, name="freehand-verifier-cancel", daemon=True)
+        watcher.start()
+        try:
+            child.run()
+        finally:
+            done.set()
+            watcher.join(1)
+        m = child.meta
+        v_cost = float(m.get("cost_usd") or 0.0) if m.get("cost_known") else 0.0
+        summary = str(m.get("finish_summary") or "").strip()
+        if not summary or summary.startswith("max_turns="):
+            summary = self._last_assistant_text(child.items)
+        if m.get("status") == "error" or not summary:
+            return True, f"verifier skipped ({m.get('status')}: {summary[:160]})", v_cost
+        has_defects = "DEFECTS:" in summary.upper()
+        if not has_defects and "VERIFIED_OK" in summary.upper():
+            return True, "VERIFIED_OK", v_cost
+        if not has_defects:
+            return True, summary[:1000], v_cost
+        return False, summary, v_cost
+
+    def configure(self, key: str, value: Any, *, persist_global: bool = True) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
         if key == "reasoning_effort":
@@ -1113,14 +1401,18 @@ class Controller:
         changes: dict[str, Any] = {key: value}
         if key == "model":
             gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(value, gw) if gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
-                    self.agent.switch_api(value, **route)
-                except ValueError as exc:
-                    raise ControlError(str(exc)) from None
+            route = session.gateway_route(value, gw) if gw else session.service_route(value, self.agent.cfg)
+            target_model = route["model"] if route and "model" in route else value
+            if route:
+                route_settings = {k: v for k, v in route.items() if k not in ("provider", "model")}
+                if route["provider"] != self.agent.provider.name:
+                    try:                                 # e.g. GPT -> Claude through one gateway: another transcript
+                        self.agent.switch_api(target_model, route["provider"], **route_settings)
+                    except ValueError as exc:
+                        raise ControlError(str(exc)) from None
                 changes.update(route)
-            changes.update(session.model_changes(self.agent.cfg, value))
+            changes["model"] = target_model
+            changes.update(session.model_changes({**self.agent.cfg, **changes}, target_model))
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
@@ -1128,7 +1420,8 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
+        if persist_global:
+            if key in ("model", "reasoning_effort"):
+                session.save_session_setting(self.agent.cfg, key, value)
+            else:
+                session.save_setting(key, value)

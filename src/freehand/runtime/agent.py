@@ -21,7 +21,9 @@ Standard library only, Python 3.9+: the runtime is copied into task containers t
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
+import difflib
 import errno
 import getpass
 import hashlib
@@ -157,6 +159,24 @@ PRICING: dict[str, dict[str, Any]] = {
     "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
                  "long_above": 200_000},
     "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
+    # OpenUncensored abliterated builds (openuncensored.com, Dec 2026): input, cached input, cache write, output.
+    "deepseek-v4.1-flash-1017-uncensored": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-uncensored-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-uncensored": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-uncensored-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-heretic": _per_million(0.28, 0.007, 0.28, 1.12),
+    "deepseek-v4.1-flash-1017-heretic-thinking": _per_million(0.28, 0.007, 0.28, 1.12),
+    "glm-5.3-flash-uncensored": _per_million(0.11, 0.045, 0.11, 0.45),
+    "glm-5.3-uncensored": _per_million(0.39, 0.045, 0.39, 1.32),
+    "kimi-k3.1-pro-uncensored": _per_million(1.50, 0.25, 1.50, 3.00),
+    "ergo-uncensored": _per_million(1.10, 0.11, 1.10, 3.33),
+    "inkling-2-small-uncensored": _per_million(0.60, 0.06, 0.60, 2.40),
+    "inkling-2-mini-uncensored": _per_million(0.15, 0.015, 0.15, 0.60),
+    "qwen3.8-27b-uncensored-fast": _per_million(0.25, 0.04, 0.25, 1.20),
+    "qwen3.8-27b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
+    "qwen4-35b-a3b-uncensored": _per_million(0.25, 0.04, 0.25, 1.20),
+    # Venice AI ZDR abliterated DeepSeek V4.1 Flash
+    "deepseek-v4-1-flash-uncensored": _per_million(0.33, 0.00825, 0.33, 1.32),
 }
 
 
@@ -225,6 +245,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
+    "enable_edit_tool": False,
+    "enable_read_tools": False,
+    "enable_mcp_tool": False,
+    "enable_subagent_tool": False,
+    "parallel_tool_execution": True,
+    "inline_status_line": False,
+    "wrap_up_on_max_turns": False,
+    "verify_on_finish": False,
+    "verify_model": None,
+    "verify_min_tools": 8,
+    "bash_deny_patterns": [],
+    "cache_aware_compaction": False,
+    "compaction_hint_ratio": 0.6,
+    "model_pricing": None,
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
@@ -301,14 +335,16 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "type": "function",
         "name": "bash",
         "description": (
-            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
-            "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr "
+            "and exit code; killed after timeout_s seconds (default 120s; pass higher timeout_s for slow builds/tests "
+            "and run them synchronously instead of nohup+sleep). Only use nohup for daemons that outlive the command."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
+                "cwd": {"type": "string",
+                        "description": "optional working directory (relative to workdir or absolute)"},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
             },
             "required": ["command"],
@@ -316,6 +352,155 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         },
     },
     ]
+
+
+def edit_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "edit_file",
+        "description": (
+            "Edit a text file by replacing an exact substring, or create/overwrite a file when old_text is omitted "
+            "or empty. Prefer edit_file over bash heredocs for clean source edits, new files, and native diffs."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
+                "old_text": {"type": "string",
+                             "description": "Exact existing text to replace; omit or pass '' to write a new file"},
+                "new_text": {"type": "string", "description": "Replacement or new file content"},
+                "replace_all": {"type": "boolean",
+                                "description": "Replace every occurrence of old_text (default false)"},
+                "description": {"type": "string", "description": "Concise description of the edit"},
+            },
+            "required": ["path", "new_text", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def read_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "read_file",
+        "description": (
+            "Read a text file with line numbers (default up to 400 lines, max 1000 per call). "
+            "Prefer read_file over bash cat/sed/nl/head, and batch multiple read_file calls in one turn."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path (relative to workdir or absolute)"},
+                "start_line": {"type": "integer", "description": "1-based starting line (default 1)"},
+                "end_line": {"type": "integer", "description": "1-based inclusive end line (optional, max 1000 lines)"},
+                "description": {"type": "string", "description": "Concise description of what is being read"},
+            },
+            "required": ["path", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def grep_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "grep_files",
+        "description": (
+            "Search files with ripgrep/regex and return bounded file:line matches (default 50, max 200). "
+            "Supports glob, exclude_glob (e.g. '*_test.go'), ignore_case, context_lines, and files_only. "
+            "Prefer grep_files over bash rg/grep."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regex pattern to search for"},
+                "path": {"type": "string", "description": "Directory or file to search (default workdir)"},
+                "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.go' or '*.py'"},
+                "exclude_glob": {"type": "string", "description": "Optional exclude glob, e.g. '*_test.go'"},
+                "ignore_case": {"type": "boolean", "description": "Case-insensitive search (default false)"},
+                "context_lines": {"type": "integer", "description": "Context lines around each match (0-5, default 0)"},
+                "files_only": {"type": "boolean", "description": "Return matching file paths only (default false)"},
+                "max_results": {"type": "integer", "description": "Max matches to return (1-200, default 50)"},
+                "description": {"type": "string", "description": "Concise description of the search"},
+            },
+            "required": ["pattern", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def glob_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "glob_files",
+        "description": (
+            "List files matching a glob pattern (e.g. '*.go', '**/*.py') with optional line counts. "
+            "Skips .git/node_modules/__pycache__. Prefer glob_files over bash ls/find/wc."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory to scan (default workdir)"},
+                "pattern": {"type": "string", "description": "Filename/path glob filter (default '*')"},
+                "exclude_glob": {"type": "string", "description": "Optional exclude glob, e.g. '*_test.go'"},
+                "with_lines": {"type": "boolean", "description": "Include line counts per file (default true)"},
+                "max_results": {"type": "integer", "description": "Max files to return (1-500, default 100)"},
+                "description": {"type": "string", "description": "Concise description of the listing"},
+            },
+            "required": ["description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def mcp_tool_spec(servers: list[str]) -> dict[str, Any]:
+    listed = ", ".join(servers) if servers else "configured servers"
+    return {
+        "type": "function",
+        "name": "mcp_call",
+        "description": (
+            f"Call an MCP server tool directly with JSON arguments (available servers: {listed}). "
+            "Pass tool='__list__' to inspect available tools on a server. Prefer mcp_call over bash CLI calls."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "MCP server name"},
+                "tool": {"type": "string", "description": "Tool name, or '__list__' to list tools on that server"},
+                "arguments": {"type": "object", "description": "JSON arguments object for the tool"},
+                "description": {"type": "string", "description": "Concise description of the MCP call"},
+            },
+            "required": ["server", "tool", "description"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def subagent_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": "subagent",
+        "description": (
+            "Spawn a focused child Freehand agent in a clean context window to research, verify, or audit an "
+            "independent subtask and return a concise summary. Call multiple subagents in one turn to run in "
+            "parallel; pass model or reasoning_effort for an independent thinking/verifier pass."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Self-contained prompt and expected output for the child"},
+                "model": {"type": "string",
+                          "description": "Optional model override (e.g. a thinking model for diff/math verification)"},
+                "reasoning_effort": {"type": "string",
+                                     "description": "Optional effort override (low, medium, high)"},
+                "max_turns": {"type": "integer", "description": "Max turns for child (1-50, default 25)"},
+                "read_only": {"type": "boolean", "description": "Disable edit_file in child (default true)"},
+                "description": {"type": "string", "description": "Short label for the subagent task"},
+            },
+            "required": ["task", "description"],
+            "additionalProperties": False,
+        },
+    }
 
 
 TOOLS: list[dict[str, Any]] = tool_specs("root")
@@ -363,7 +548,15 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {
+    "bash": ("command",),
+    "edit_file": ("path", "new_text"),
+    "read_file": ("path",),
+    "grep_files": ("pattern",),
+    "glob_files": (),
+    "mcp_call": ("server", "tool"),
+    "subagent": ("task",),
+}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -543,8 +736,9 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     head = limit // 2
     tail = limit - head
     removed = len(text) - head - tail
-    where = f"; full output: {full_path}" if full_path else ""
-    return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
+    lines = text.count("\n") + 1
+    where = f"; full output ({len(text):,} chars / {lines:,} lines): {full_path}" if full_path else ""
+    return text[:head] + f"\n…[{removed:,} chars truncated{where}]…\n" + text[-tail:]
 
 
 class ModelError(Exception):
@@ -731,8 +925,11 @@ class Agent:
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._cancel_lock = threading.Lock() # synchronizes cancel() with _procs / _abort registration
+        self._state_lock = threading.Lock()  # serializes journal/meta updates across parallel tool threads
+        self._proc: subprocess.Popen | None = None    # kept for single-call callers; all active procs live in _procs
+        self._procs: set[subprocess.Popen] = set()
+        self._child_cancels: list[Callable[[], None]] = []
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -749,7 +946,14 @@ class Agent:
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
+        self.pre_edit_hook: Callable[[dict[str, Any]], str | None] | None = None
+        self.pre_tool_hook: Callable[[str, dict[str, Any], str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
+        self.mcp_caller: Callable[[str, str, dict[str, Any]], str] | None = None
+        self.mcp_server_names: list[str] = []
+        self.subagent_runner: Callable[..., str] | None = None
+        self.verifier_runner: Callable[[dict[str, Any], threading.Event], tuple[bool, str, float]] | None = None
+        self._turn_edited: set[str] = set()
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -760,7 +964,18 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        specs = tool_specs(self.user)
+        if self.cfg.get("enable_read_tools"):
+            specs.append(read_tool_spec())
+            specs.append(grep_tool_spec())
+            specs.append(glob_tool_spec())
+        if self.cfg.get("enable_edit_tool"):
+            specs.append(edit_tool_spec())
+        if self.cfg.get("enable_mcp_tool") and self.mcp_caller is not None and self.mcp_server_names:
+            specs.append(mcp_tool_spec(self.mcp_server_names))
+        if self.cfg.get("enable_subagent_tool") and self.subagent_runner is not None:
+            specs.append(subagent_tool_spec())
+        return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -794,14 +1009,23 @@ class Agent:
                 pass
 
     def cancel(self) -> None:
-        """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
+        """Stop the running turn: cut the model response, kill running commands; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
-        if proc is not None:
+            procs = list(self._procs)
+            if self._proc is not None and self._proc not in procs:
+                procs.append(self._proc)
+            children = list(self._child_cancels)
+            resp, abort = self._resp, self._abort
+        for proc in procs:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
+                pass
+        for stop_child in children:
+            try:
+                stop_child()
+            except Exception:  # noqa: BLE001
                 pass
         if abort is not None:
             try:
@@ -1353,7 +1577,7 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+        pr = self._pricing_for(priced)
         m = self.meta
         reported_cost = u.get("cost_usd")
         if pr:
@@ -1385,6 +1609,27 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        self.observe("usage", input_tokens=inp, cached_tokens=cached, output_tokens=out,
+                     last_context_tokens=m["last_context_tokens"], context_window=self.cfg.get("context_window"),
+                     cost_usd=m["cost_usd"], cost_known=m.get("cost_known", True))
+
+    def _pricing_for(self, priced: str) -> dict[str, Any] | None:
+        if self.cfg.get("pricing_per_token"):
+            return self.cfg["pricing_per_token"]
+        custom = self.cfg.get("model_pricing")
+        if isinstance(custom, dict):
+            bm = base_model(priced)
+            for key in (priced, priced.lower(), bm, bm.lower()):
+                entry = custom.get(key)
+                if isinstance(entry, dict):
+                    if "input_per_m" in entry or "output_per_m" in entry:
+                        inp_m = float(entry.get("input_per_m", 0))
+                        return _per_million(inp_m, float(entry.get("cached_input_per_m", 0)),
+                                            float(entry.get("cache_write_per_m", inp_m)),
+                                            float(entry.get("output_per_m", 0)))
+                    return entry
+        return (PRICING.get(priced) or PRICING.get(priced.lower())
+                or PRICING.get(base_model(priced)) or cached_pricing(priced))
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1500,11 +1745,25 @@ class Agent:
             return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
-        cwd = self.cfg.get("workdir") or "/app"
-        Path(cwd).mkdir(parents=True, exist_ok=True)
+        base_cwd = Path(self.cfg.get("workdir") or "/app")
+        raw_cwd = args.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            cand = Path(raw_cwd.strip())
+            cwd_path = cand if cand.is_absolute() else (base_cwd / cand)
+            if not cwd_path.is_dir():
+                return f"bash: cwd {cwd_path} does not exist; the command was not run"
+            cwd = str(cwd_path.resolve())
+        else:
+            cwd = str(base_cwd)
+            base_cwd.mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        policy_hit = self._check_bash_policy(cmd)
+        if policy_hit:
+            with self._state_lock:
+                self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit, command=cmd[:500])
+            return f"bash: blocked by policy (matched {policy_hit!r}); the command was not run"
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -1519,6 +1778,7 @@ class Agent:
                                  stdin=subprocess.DEVNULL, start_new_session=True, env=env)
             with self._cancel_lock:
                 self._proc = p
+                self._procs.add(p)
                 cancelled = self._cancel.is_set()
             if cancelled:
                 try:
@@ -1544,7 +1804,9 @@ class Agent:
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
-                    self._proc = None
+                    self._procs.discard(p)
+                    if self._proc is p:
+                        self._proc = None
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1563,11 +1825,385 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
-        self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        with self._state_lock:
+            self.meta["bash_calls"] += 1
+            self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                         chars=len(text), output=str(outfile))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _check_bash_policy(self, cmd: str) -> str | None:
+        patterns: list[str] = []
+        configured = self.cfg.get("bash_deny_patterns")
+        if isinstance(configured, list):
+            patterns.extend(str(p) for p in configured if isinstance(p, str) and p)
+        raw_env = os.environ.get("FREEHAND_DENY_PATTERNS", "").strip()
+        if raw_env:
+            if raw_env.startswith("["):
+                try:
+                    parsed = json.loads(raw_env)
+                    if isinstance(parsed, list):
+                        patterns.extend(str(p) for p in parsed if isinstance(p, str) and p)
+                except ValueError:
+                    patterns.append(raw_env)
+            else:
+                patterns.extend(line.strip() for line in raw_env.splitlines() if line.strip())
+        for pat in patterns:
+            try:
+                if re.search(pat, cmd):
+                    return pat
+            except re.error:
+                if pat in cmd:
+                    return pat
+        return None
+
+    def tool_edit_file(self, args: dict[str, Any], k: int) -> tuple[str, dict[str, Any] | None]:
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):
+            self._check_cancel()
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return "edit_file: path must be non-empty; nothing was changed", None
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if self.pre_edit_hook:
+            blocked = self.pre_edit_hook({**args, "resolved_path": str(target)})
+            if blocked:
+                return f"edit_file: blocked by hook: {blocked}", None
+        old_text = str(args.get("old_text") or "")
+        new_text = str(args.get("new_text") or "")
+        replace_all = bool(args.get("replace_all", False))
+        existed = target.is_file()
+        before = target.read_text(encoding="utf-8") if existed else None
+        if old_text == "":
+            after = new_text
+        else:
+            if not existed or before is None:
+                return f"edit_file: {target} does not exist; omit old_text or pass '' to create it", None
+            count = before.count(old_text)
+            if count == 0:
+                hint = self._closest_match_hint(before, old_text)
+                return f"edit_file: old_text not found in {target}; nothing was changed{hint}", None
+            if count > 1 and not replace_all:
+                return (f"edit_file: old_text matched {count} times in {target}; "
+                        "add context or set replace_all=true"), None
+            after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.freehand.{os.getpid()}.{k}.tmp")
+        tmp.write_text(after, encoding="utf-8")
+        os.replace(tmp, target)
+        diff = {"path": str(target), "oldText": before, "newText": after}
+        with self._state_lock:
+            self.meta["patches"] = self.meta.get("patches", 0) + 1
+            try:
+                rel_p = str(target.relative_to(cwd.resolve()))
+            except ValueError:
+                rel_p = str(target)
+            self._turn_edited.add(rel_p)
+            self.journal("tool_result", tool="edit_file", path=str(target), created=not existed, chars=len(after))
+        action = "created" if not existed else "updated"
+        return f"edit_file: {action} {target} ({len(after)} chars)", diff
+
+    @staticmethod
+    def _closest_match_hint(before: str, old_text: str) -> str:
+        blines = before.splitlines()
+        olines = old_text.splitlines()
+        if not blines or not olines or len(blines) > 6000:
+            return ""
+        needle = "\n".join(l.strip() for l in olines[:25])
+        if not needle:
+            return ""
+        win = min(len(olines), 25)
+        first_strip = olines[0].strip()
+        best_ratio, best_idx = 0.0, -1
+        candidates = [i for i, line in enumerate(blines) if first_strip and first_strip in line]
+        if not candidates:
+            step = max(1, len(blines) // 300)
+            candidates = list(range(0, max(1, len(blines) - win + 1), step))
+        for i in candidates[:120]:
+            chunk = "\n".join(l.strip() for l in blines[i:i + win])
+            r = difflib.SequenceMatcher(None, needle, chunk).ratio()
+            if r > best_ratio:
+                best_ratio, best_idx = r, i
+        if best_ratio < 0.45 or best_idx < 0:
+            return ""
+        lo = max(0, best_idx - 1)
+        hi = min(len(blines), best_idx + win + 1)
+        snippet = "\n".join(f"{n}: {blines[n - 1][:240]}" for n in range(lo + 1, hi + 1))
+        return f"\nClosest match (lines {lo + 1}-{hi}, similarity {best_ratio:.0%}):\n{snippet}"
+
+    def tool_read_file(self, args: dict[str, Any], k: int) -> str:
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            return "read_file: path must be non-empty"
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.is_file():
+            return f"read_file: {target} does not exist or is not a file"
+        raw = target.read_bytes()
+        if b"\x00" in raw[:8192]:
+            return f"read_file: {target} looks like a binary file ({len(raw):,} bytes)"
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        total = len(lines)
+        start = max(1, int(args.get("start_line") or 1))
+        end_arg = args.get("end_line")
+        end = int(end_arg) if end_arg is not None else min(total, start + 399)
+        if end - start + 1 > 1000:
+            end = start + 999
+        end = min(total, max(start - 1, end))
+        shown = [f"{i}: {lines[i - 1][:500]}" for i in range(start, end + 1)]
+        cwd_res = cwd.resolve()
+        try:
+            label = str(target.relative_to(cwd_res))
+        except ValueError:
+            label = str(target)
+        header = f"[read_file {label}: lines {start}-{end} of {total}]"
+        if end < total:
+            header += f" ({total - end} more lines; next start_line={end + 1})"
+        out = header + ("\n" + "\n".join(shown) if shown else "\n(empty)")
+        limit = max(int(self.cfg.get("tool_output_max_chars") or 40000), 36000)
+        with self._state_lock:
+            self.journal("tool_result", tool="read_file", path=str(target), lines=len(shown), total=total)
+        return truncate_middle(out, limit, None)
+
+    def tool_grep_files(self, args: dict[str, Any], k: int) -> str:
+        pattern = str(args.get("pattern") or "")
+        if not pattern:
+            return "grep_files: pattern must be non-empty"
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        cwd_res = cwd.resolve()
+        raw_path = str(args.get("path") or ".").strip()
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.exists():
+            return f"grep_files: {target} does not exist"
+        max_res = min(200, max(1, int(args.get("max_results") or 50)))
+        glob_pat = str(args.get("glob") or "").strip()
+        exclude_pat = str(args.get("exclude_glob") or "").strip()
+        ignore_case = bool(args.get("ignore_case", False))
+        ctx_lines = min(5, max(0, int(args.get("context_lines") or 0)))
+        files_only = bool(args.get("files_only", False))
+        rg_bin = shutil.which("rg")
+        matches: list[str] = []
+        truncated = False
+        if rg_bin:
+            argv = [rg_bin, "--no-heading", "--color=never"]
+            if files_only:
+                argv.append("--files-with-matches")
+            else:
+                argv.extend(["--line-number", "--max-columns=240", "--max-columns-preview"])
+                if ctx_lines:
+                    argv.extend(["-C", str(ctx_lines)])
+            if ignore_case:
+                argv.append("-i")
+            for g in [x.strip() for x in glob_pat.split(",") if x.strip()]:
+                argv.extend(["--glob", g])
+            for eg in [x.strip() for x in exclude_pat.split(",") if x.strip()]:
+                argv.extend(["--glob", eg if eg.startswith("!") else f"!{eg}"])
+            argv.extend(["--", pattern])
+            if target == cwd_res:
+                argv.append(".")
+            else:
+                try:
+                    argv.append(str(target.relative_to(cwd_res)))
+                except ValueError:
+                    argv.append(str(target))
+            p = subprocess.run(argv, cwd=str(cwd_res), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=30)
+            if p.returncode not in (0, 1):
+                return f"grep_files: rg failed (exit {p.returncode}): {p.stderr.strip()[:400]}"
+            line_cap = max_res * (2 * ctx_lines + 2) if ctx_lines and not files_only else max_res
+            for line in p.stdout.splitlines():
+                if len(matches) >= line_cap:
+                    truncated = True
+                    break
+                if line.startswith("./"):
+                    line = line[2:]
+                matches.append(line[:260])
+        else:
+            flags = re.IGNORECASE if ignore_case else 0
+            try:
+                rx = re.compile(pattern, flags)
+            except re.error as exc:
+                return f"grep_files: invalid regex ({exc})"
+            import fnmatch
+            inc = [x.strip() for x in glob_pat.split(",") if x.strip() and not x.strip().startswith("!")]
+            exc_globs = [x.strip().lstrip("!") for x in glob_pat.split(",") if x.strip().startswith("!")]
+            exc_globs += [x.strip().lstrip("!") for x in exclude_pat.split(",") if x.strip()]
+            files = [target] if target.is_file() else [p for p in sorted(target.rglob("*")) if p.is_file()]
+            for fp in files:
+                if ".git" in fp.parts:
+                    continue
+                if inc and not any(fnmatch.fnmatch(fp.name, g) for g in inc):
+                    continue
+                if exc_globs and any(fnmatch.fnmatch(fp.name, g) for g in exc_globs):
+                    continue
+                try:
+                    data = fp.read_bytes()
+                    if b"\x00" in data[:4096]:
+                        continue
+                    try:
+                        disp = str(fp.relative_to(cwd_res))
+                    except ValueError:
+                        disp = str(fp)
+                    flines = data.decode("utf-8", errors="replace").splitlines()
+                    hit_lines = [i for i, line in enumerate(flines) if rx.search(line)]
+                    if not hit_lines:
+                        continue
+                    if files_only:
+                        if len(matches) >= max_res:
+                            truncated = True
+                            break
+                        matches.append(disp)
+                        continue
+                    shown_idx: set[int] = set()
+                    for hi in hit_lines:
+                        if len(matches) >= max_res * (2 * ctx_lines + 2 if ctx_lines else 1):
+                            truncated = True
+                            break
+                        lo, up = max(0, hi - ctx_lines), min(len(flines) - 1, hi + ctx_lines)
+                        for idx in range(lo, up + 1):
+                            if idx in shown_idx:
+                                continue
+                            shown_idx.add(idx)
+                            sep = ":" if idx == hi else "-"
+                            matches.append(f"{disp}{sep}{idx + 1}{sep}{flines[idx][:240]}")
+                except OSError:
+                    continue
+                if truncated:
+                    break
+        with self._state_lock:
+            self.journal("tool_result", tool="grep_files", pattern=pattern[:120], matches=len(matches))
+        if not matches:
+            return f"[grep_files: 0 matches for {pattern!r} in {target}]"
+        tail = f"\n[capped at {max_res} matches; narrow path/pattern/glob for more]" if truncated else ""
+        out = "\n".join(matches) + tail
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        if len(out) > limit:
+            outfile = self.out_path(k)
+            outfile.write_text(out, encoding="utf-8")
+            return truncate_middle(out, limit, str(outfile))
+        return out
+
+    def tool_glob_files(self, args: dict[str, Any], k: int) -> str:
+        import fnmatch
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        cwd_res = cwd.resolve()
+        raw_path = str(args.get("path") or ".").strip()
+        target = Path(raw_path)
+        if not target.is_absolute():
+            target = cwd / target
+        target = target.resolve()
+        if not target.exists():
+            return f"glob_files: {target} does not exist"
+        pat = str(args.get("pattern") or "*").strip() or "*"
+        exclude_pat = str(args.get("exclude_glob") or "").strip()
+        exc_globs = [x.strip().lstrip("!") for x in exclude_pat.split(",") if x.strip()]
+        with_lines = bool(args.get("with_lines", True))
+        max_res = min(500, max(1, int(args.get("max_results") or 100)))
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", "dist", "build"}
+        found: list[tuple[str, int | None]] = []
+        truncated = False
+        if target.is_file():
+            iter_files = [target]
+        else:
+            iter_files = []
+            for root_s, dirs, files in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                for fn in sorted(files):
+                    iter_files.append(Path(root_s) / fn)
+        for fp in iter_files:
+            try:
+                rel_t = str(fp.relative_to(target))
+            except ValueError:
+                rel_t = fp.name
+            if not (fnmatch.fnmatch(fp.name, pat) or fnmatch.fnmatch(rel_t, pat)):
+                continue
+            if exc_globs and any(fnmatch.fnmatch(fp.name, g) or fnmatch.fnmatch(rel_t, g) for g in exc_globs):
+                continue
+            if len(found) >= max_res:
+                truncated = True
+                break
+            try:
+                disp = str(fp.relative_to(cwd_res))
+            except ValueError:
+                disp = str(fp)
+            lcount: int | None = None
+            if with_lines:
+                try:
+                    data = fp.read_bytes()
+                    if b"\x00" not in data[:4096]:
+                        lcount = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+                except OSError:
+                    lcount = None
+            found.append((disp, lcount))
+        with self._state_lock:
+            self.journal("tool_result", tool="glob_files", pattern=pat[:120], files=len(found))
+        if not found:
+            return f"[glob_files: 0 files matching {pat!r} in {target}]"
+        lines = [f"{p} ({n} lines)" if n is not None else p for p, n in found]
+        tail = f"\n[capped at {max_res} files; narrow path/pattern for more]" if truncated else ""
+        out = "\n".join(lines) + tail
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        return truncate_middle(out, limit, None)
+
+    def tool_mcp_call(self, args: dict[str, Any], k: int) -> str:
+        if self.mcp_caller is None:
+            return "mcp_call: MCP caller is not configured in this session"
+        server = str(args.get("server") or "").strip()
+        tool = str(args.get("tool") or "").strip()
+        tool_args = args.get("arguments")
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return "mcp_call: arguments must be a JSON object"
+        raw = self.mcp_caller(server, tool, tool_args)
+        outfile = self.out_path(k)
+        outfile.write_text(raw, encoding="utf-8")
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        with self._state_lock:
+            self.journal("tool_result", tool="mcp_call", server=server, mcp_tool=tool, chars=len(raw))
+        return truncate_middle(raw, limit, str(outfile))
+
+    def tool_subagent(self, args: dict[str, Any], k: int) -> str:
+        if self.subagent_runner is None:
+            return "subagent: subagent runner is not configured in this session"
+        task = str(args.get("task") or "").strip()
+        if not task:
+            return "subagent: task must be non-empty"
+        model = str(args.get("model") or "").strip() or None
+        effort = str(args.get("reasoning_effort") or "").strip() or None
+        max_turns = min(50, max(1, int(args.get("max_turns") or 25)))
+        read_only = bool(args.get("read_only", True))
+        stop_ev = threading.Event()
+        with self._cancel_lock:
+            if self._cancel.is_set():
+                raise Cancelled()
+            self._child_cancels.append(stop_ev.set)
+        try:
+            try:
+                out = self.subagent_runner(task, model, max_turns, read_only, stop_ev, effort=effort)
+            except TypeError:
+                out = self.subagent_runner(task, model, max_turns, read_only, stop_ev)
+        finally:
+            with self._cancel_lock:
+                try:
+                    self._child_cancels.remove(stop_ev.set)
+                except ValueError:
+                    pass
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        with self._state_lock:
+            self.journal("tool_result", tool="subagent", model=model or self.cfg.get("model"), chars=len(out))
+        return truncate_middle(out, limit, None)
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1591,9 +2227,16 @@ class Agent:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+        hint = ""
+        if self.cfg.get("cache_aware_compaction"):
+            win = int(self.cfg.get("context_window") or 0)
+            ratio = float(self.cfg.get("compaction_hint_ratio") or 0.6)
+            limit = int(win * ratio) if win > 0 else 180_000
+            if m["last_context_tokens"] >= limit:
+                hint = f" | [context >= {limit:,}: compact transcript.json now]"
         return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+                f"{(now() - m['t0']) / 60:.1f} min elapsed{hint}")
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -1677,19 +2320,193 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _git_dirty_files(self) -> set[str]:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return set()
+        try:
+            p = subprocess.run([git_bin, "status", "--porcelain"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        if p.returncode != 0:
+            return set()
+        out: set[str] = set()
+        for line in p.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            out.add(path_part.strip('"'))
+        return out
+
+    def _git_diff_text(self, max_chars: int = 16000) -> str:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return ""
+        try:
+            p = subprocess.run([git_bin, "diff", "HEAD"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if p.returncode != 0:
+            return ""
+        return truncate_middle(p.stdout, max_chars, None) if len(p.stdout) > max_chars else p.stdout
+
+    def _git_untracked_files(self) -> set[str]:
+        cwd = Path(self.cfg.get("workdir") or "/app")
+        git_bin = shutil.which("git")
+        if not git_bin or not cwd.is_dir():
+            return set()
+        try:
+            p = subprocess.run([git_bin, "ls-files", "--others", "--exclude-standard"], cwd=str(cwd),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return {l.strip() for l in p.stdout.splitlines() if l.strip()} if p.returncode == 0 else set()
+
+    def _run_deterministic_checks(self, changed: set[str]) -> tuple[list[str], list[str]]:
+        cwd = Path(self.cfg.get("workdir") or "/app").resolve()
+        existing: list[tuple[str, Path]] = []
+        for rel in sorted(changed):
+            p = Path(rel)
+            abs_p = p if p.is_absolute() else (cwd / p)
+            if abs_p.is_file():
+                try:
+                    disp = str(abs_p.resolve().relative_to(cwd))
+                except ValueError:
+                    disp = str(abs_p)
+                existing.append((disp, abs_p.resolve()))
+        passed: list[str] = []
+        failures: list[str] = []
+        go_files = [(d, p) for d, p in existing if p.suffix == ".go"]
+        if go_files:
+            gofmt = shutil.which("gofmt")
+            if gofmt:
+                try:
+                    res = subprocess.run([gofmt, "-l", *[str(p) for _, p in go_files]], cwd=str(cwd),
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                    bad = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+                    if bad:
+                        failures.append("gofmt unformatted files: " + ", ".join(bad[:20]))
+                    else:
+                        passed.append("gofmt")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            go_bin = shutil.which("go")
+            if go_bin:
+                pkgs = sorted({("./" + str(Path(d).parent) if str(Path(d).parent) != "." else ".")
+                               for d, _ in go_files if not Path(d).is_absolute()})
+                if pkgs:
+                    try:
+                        res = subprocess.run([go_bin, "vet", *pkgs], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                             capture_output=True, text=True, timeout=45)
+                        if res.returncode != 0:
+                            out = (res.stdout + res.stderr).strip()[:2000]
+                            failures.append(f"go vet failed:\n{out}")
+                        else:
+                            passed.append("go vet")
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                if (cwd / "lint" / "nocomments").is_dir():
+                    try:
+                        res = subprocess.run([go_bin, "run", "./lint/nocomments", "-base", "HEAD"], cwd=str(cwd),
+                                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                        if res.returncode != 0:
+                            out = (res.stdout + res.stderr).strip()[:2000]
+                            failures.append(f"lint/nocomments failed:\n{out}")
+                        else:
+                            passed.append("lint/nocomments")
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    untracked = self._git_untracked_files()
+                    allowed = ("//go:", "//nolint", "//export ", "//extern ", "//line ",
+                               "//lint:", "// +build", "//sys ", "//sysnb ")
+                    bad_comments: list[str] = []
+                    for d, p in go_files:
+                        if d not in untracked:
+                            continue
+                        try:
+                            for lno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                                st = line.strip()
+                                if (st.startswith("//") and not st.startswith(allowed)) or st.startswith("/*"):
+                                    bad_comments.append(f"{d}:{lno}: {st[:80]}")
+                                    if len(bad_comments) >= 15:
+                                        break
+                        except OSError:
+                            continue
+                    if bad_comments:
+                        failures.append("untracked Go comments found:\n" + "\n".join(bad_comments))
+                    elif any(d in untracked for d, _ in go_files):
+                        passed.append("untracked-nocomments")
+        py_files = [str(p) for _, p in existing if p.suffix == ".py"]
+        if py_files:
+            pyf = shutil.which("pyflakes")
+            if pyf:
+                try:
+                    res = subprocess.run([pyf, *py_files], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=20)
+                    if res.returncode != 0:
+                        out = (res.stdout + res.stderr).strip()[:2000]
+                        failures.append(f"pyflakes failed:\n{out}")
+                    else:
+                        passed.append("pyflakes")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return passed, failures
+
+    def _last_user_request(self) -> str:
+        for item in reversed(self.items):
+            if not isinstance(item, dict) or item.get("role") != "user":
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(str(p.get("text") or "") for p in content
+                                 if isinstance(p, dict) and p.get("type") in ("input_text", "text"))
+            else:
+                continue
+            st = text.strip()
+            if not st or st.startswith("[harness"):
+                continue
+            if "</context>" in st:
+                st = st.split("</context>", 1)[1].strip()
+            return st[:4000]
+        return ""
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
+        start_tools = self.meta["tool_calls"]
+        self._turn_edited = set()
+        verify_on = bool(self.cfg.get("verify_on_finish"))
+        baseline_dirty = self._git_dirty_files() if verify_on else set()
+        det_verify_rounds = 0
+        llm_verify_done = False
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
+        wrapped_up = False
         while True:
             m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
-                return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
+            max_turns = int(self.cfg.get("max_turns") or 10**9)
+            if m["turn"] - start_turn >= max_turns:
+                if self.cfg.get("wrap_up_on_max_turns") and not wrapped_up:
+                    wrapped_up = True
+                    self.append_note(
+                        "[harness] Turn budget reached. Do NOT call any tools. Synthesize all verified findings, "
+                        "exact file:line citations, and remaining gaps from what you already read into a concise "
+                        "final report now."
+                    )
+                else:
+                    return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
@@ -1806,6 +2623,12 @@ class Agent:
             empty_replies = 0
             if progress is not None:
                 progress.observe(reply)
+            if wrapped_up and calls:
+                if reply:
+                    self.journal("assistant", text=reply)
+                self.save_transcript()
+                self.save_meta()
+                return "stopped_max_turns", reply.strip() or f"max_turns={self.cfg.get('max_turns')} reached"
             self.items.extend(new_items)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
@@ -1813,42 +2636,170 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
+            prepared: list[tuple[int, dict[str, Any], str, dict[str, Any], str | None, str]] = []
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
-                name = call.get("name")
+                name = str(call.get("name") or "")
+                cid = str(call.get("call_id") or f"call_{self.meta['turn']}_{k}")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
+                    args, err_res = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
+                    err_res = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
-                if result is None:
-                    try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))
+                self.observe("tool_start", call_id=cid, name=name, args=args,
+                             output=str(self.out_path(k)) if name == "bash" and err_res is None else None)
+                prepared.append((k, call, name, args, err_res, cid))
+
+            def _exec_one(entry: tuple[int, dict[str, Any], str, dict[str, Any], str | None, str]
+                          ) -> tuple[str, dict[str, Any] | None]:
+                k, _call, name, args, err_res, cid = entry
+                if err_res is not None:
+                    return err_res, None
+                self._check_cancel()
+                if name == "bash":
+                    policy_hit = self._check_bash_policy(str(args.get("command") or ""))
+                    if policy_hit:
+                        with self._state_lock:
+                            self.journal("tool_policy_blocked", tool="bash", pattern=policy_hit,
+                                         command=str(args.get("command") or "")[:500])
+                        return f"bash: blocked by policy (matched {policy_hit!r}); the command was not run", None
+                if self.pre_tool_hook is not None:
+                    blocked = self.pre_tool_hook(name, args, cid)
+                    if blocked:
+                        return f"{name}: blocked by hook: {blocked}", None
+                try:
+                    if name == "bash":
+                        return self.tool_bash(args, k), None
+                    if name == "edit_file" and self.cfg.get("enable_edit_tool"):
+                        return self.tool_edit_file(args, k)
+                    if name == "read_file" and self.cfg.get("enable_read_tools"):
+                        return self.tool_read_file(args, k), None
+                    if name == "grep_files" and self.cfg.get("enable_read_tools"):
+                        return self.tool_grep_files(args, k), None
+                    if name == "glob_files" and self.cfg.get("enable_read_tools"):
+                        return self.tool_glob_files(args, k), None
+                    if name == "mcp_call" and self.cfg.get("enable_mcp_tool"):
+                        return self.tool_mcp_call(args, k), None
+                    if name == "subagent" and self.cfg.get("enable_subagent_tool"):
+                        return self.tool_subagent(args, k), None
+                    return f"unknown tool {name}", None
+                except Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+                    res = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                    with self._state_lock:
+                        self.journal("tool_error", tool=name, error=res[:3000])
+                    return res, None
+
+            outcomes: list[tuple[str, dict[str, Any] | None]]
+            if len(prepared) > 1 and self.cfg.get("parallel_tool_execution", True):
+                workers = min(len(prepared), 8)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_exec_one, entry) for entry in prepared]
+                    outcomes = [f.result() for f in futures]
+            else:
+                outcomes = [_exec_one(entry) for entry in prepared]
+
+            inline_status = bool(self.cfg.get("inline_status_line") and self.cfg.get("status_line", True) and prepared)
+            status_text = self.status_line() if self.cfg.get("status_line", True) else ""
+            final_turn_nudge = ""
+            if (self.cfg.get("wrap_up_on_max_turns") and not wrapped_up and calls
+                    and max_turns >= 2 and m["turn"] - start_turn == max_turns - 1):
+                final_turn_nudge = (
+                    "[harness] 1 turn remaining in your turn budget. On the next turn do NOT call any tools; "
+                    "return your complete final findings summary now."
+                )
+                if status_text:
+                    status_text = status_text + "\n" + final_turn_nudge
+            for idx, (entry, (result, diff)) in enumerate(zip(prepared, outcomes)):
+                _k, call, name, args, _err_res, cid = entry
+                wire_result = (result + "\n" + status_text) if (inline_status and idx == len(prepared) - 1) else result
+                self.items.append(self.provider.tool_result(call.get("call_id"), wire_result))
+                extra = {"diff": diff} if diff else {}
+                self.observe("tool_end", call_id=cid, name=name, args=args, result=result, **extra)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+            if self.cfg.get("status_line", True) and not inline_status:
+                self.append_note(status_text)
+            elif final_turn_nudge and not status_text:
+                self.append_note(final_turn_nudge)
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if verify_on:
+                    changed = (self._git_dirty_files() - baseline_dirty) | set(self._turn_edited)
+                    turn_tools = self.meta["tool_calls"] - start_tools
+                    det_passed: list[str] = []
+                    if changed and det_verify_rounds < 2:
+                        det_passed, det_failures = self._run_deterministic_checks(changed)
+                        if det_failures:
+                            det_verify_rounds += 1
+                            vid = f"verify_det_{self.meta['turn']}"
+                            msg = "\n".join(det_failures)
+                            self.observe("tool_start", call_id=vid, name="verify",
+                                         args={"description": "Deterministic checks", "files": sorted(changed)[:20]})
+                            self.journal("verify", layer="deterministic", ok=False, failures=det_failures)
+                            self.observe("tool_end", call_id=vid, name="verify",
+                                         args={"description": "Deterministic checks"}, result=f"DEFECTS:\n{msg}")
+                            self.append_note(
+                                "[harness verify: deterministic checks failed on your changed files. "
+                                "Fix these issues and reply concisely.]\n" + msg
+                            )
+                            self.save_transcript()
+                            self.save_meta()
+                            continue
+                    min_tools = int(self.cfg.get("verify_min_tools") or 8)
+                    if (not llm_verify_done and self.verifier_runner is not None
+                            and (changed or turn_tools >= min_tools)):
+                        llm_verify_done = True
+                        mode = "coding" if changed else "research"
+                        vid = f"verify_llm_{self.meta['turn']}"
+                        v_args = {"description": f"Independent {mode} verification", "mode": mode}
+                        self.observe("tool_start", call_id=vid, name="verify", args=v_args)
+                        stop_ev = threading.Event()
+                        with self._cancel_lock:
+                            if self._cancel.is_set():
+                                raise Cancelled()
+                            self._child_cancels.append(stop_ev.set)
+                        try:
+                            payload = {
+                                "mode": mode,
+                                "task": self._last_user_request(),
+                                "draft": reply[:10000],
+                                "changed": sorted(changed),
+                                "diff": self._git_diff_text(16000) if changed else "",
+                                "det_passed": det_passed,
+                            }
+                            v_ok, verdict, v_cost = self.verifier_runner(payload, stop_ev)
+                        finally:
+                            with self._cancel_lock:
+                                try:
+                                    self._child_cancels.remove(stop_ev.set)
+                                except ValueError:
+                                    pass
+                        if v_cost > 0:
+                            self.meta["cost_usd"] = round(float(self.meta.get("cost_usd") or 0.0) + v_cost, 6)
+                            self.meta["cost_known"] = True
+                        self.journal("verify", layer="subagent", mode=mode, ok=v_ok,
+                                     cost_usd=round(v_cost, 6), verdict=verdict[:2000])
+                        det_tag = f"checks={','.join(det_passed)} " if det_passed else ""
+                        cost_tag = f"cost=${v_cost:.4f}" if v_cost > 0 else "cost=$0"
+                        res_text = f"{'VERIFIED_OK' if v_ok else 'DEFECTS'} ({det_tag}{cost_tag})\n{verdict}"
+                        self.observe("tool_end", call_id=vid, name="verify", args=v_args, result=res_text)
+                        self.save_meta()
+                        if not v_ok and verdict.strip():
+                            self.append_note(
+                                "[harness verify: an independent read-only verifier flagged concrete issues. "
+                                "Check each item, fix any real defects, and return your final concise answer.]\n"
+                                + verdict[:4000]
+                            )
+                            self.save_transcript()
+                            continue
                 return ("replied" if interactive else "done"), reply
 
 
