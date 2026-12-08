@@ -391,3 +391,71 @@ def test_multi_provider_service_route():
     # OpenRouter uses org/model slugs natively and must NOT be rerouted.
     assert session.service_route("anthropic/claude-opus-5.5", {"api_base": "https://openrouter.ai/api/v1"}) is None
 
+
+def test_parallel_same_server_mcp_calls_queue_cleanly(tmp_path):
+    from test_mcp import STDIO_SERVER
+    script = tmp_path / "mcp_srv.py"
+    script.write_text(STDIO_SERVER, encoding="utf-8")
+    srv = FakeResponses([
+        [
+            call("mcp_call", 1, server="host", tool="echo", arguments={"text": "ONE"}, description="Echo 1"),
+            call("mcp_call", 2, server="host", tool="echo", arguments={"text": "TWO"}, description="Echo 2"),
+            call("mcp_call", 3, server="host", tool="echo", arguments={"text": "THREE"}, description="Echo 3"),
+        ],
+        [say("All three succeeded")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--mcp-tool"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {
+            "cwd": str(tmp_path),
+            "mcpServers": [{"name": "host", "command": sys.executable, "args": [str(script)], "env": []}],
+        })["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "call 3x"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        outs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert len(outs) == 3
+        assert "ONE" in outs[0] and "TWO" in outs[1] and "THREE" in outs[2]
+        assert not any("failed or disconnected" in o or "busy" in o for o in outs)
+    finally:
+        peer.close()
+        srv.close()
+
+
+def test_subagent_max_turns_synthesizes_final_summary(tmp_path):
+    sample = tmp_path / "notes.txt"
+    sample.write_text("line one\nline two\n", encoding="utf-8")
+    # Turn 0 (parent): launch subagent with max_turns=2.
+    # Turn 1 (child turn 1): read_file -> triggers 1-turn-remaining nudge.
+    # Turn 2 (child turn 2): read_file again -> hits max_turns=2, triggers forced wrap-up turn.
+    # Turn 3 (child wrap-up): synthesizes findings without tool calls.
+    # Turn 4 (parent): receives findings and finishes.
+    srv = FakeResponses([
+        [call("subagent", 1, task="Inspect notes.txt", max_turns=2, description="Read notes")],
+        [call("read_file", 10, path="notes.txt", start_line=1, end_line=1, description="Read line 1")],
+        [call("read_file", 11, path="notes.txt", start_line=2, end_line=2, description="Read line 2")],
+        [say("SYNTHESIZED_FINDINGS_OK")],
+        [say("Parent done")],
+    ])
+    configure(srv)
+    peer = Peer(extra_args=["--coding-tools", "--subagent-tool", "--inline-status"])
+    try:
+        peer.initialize()
+        sid = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})["sessionId"]
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]})
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        child_turn2_in = json.dumps(srv.requests[2]["input"])
+        assert "1 turn remaining" in child_turn2_in
+        child_wrap_in = json.dumps(srv.requests[3]["input"])
+        assert "Turn budget reached" in child_wrap_in
+        assert srv.requests[3]["tools"] == srv.requests[1]["tools"]
+        parent_outs = [i["output"] for i in srv.requests[4]["input"] if i.get("type") == "function_call_output"]
+        assert len(parent_outs) == 1
+        assert "status=done" in parent_outs[0]
+        assert "SYNTHESIZED_FINDINGS_OK" in parent_outs[0]
+    finally:
+        peer.close()
+        srv.close()
+
+

@@ -237,6 +237,8 @@ class Controller:
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
+        self._mcp_locks: dict[str, threading.Lock] = {}
+        self._mcp_locks_guard = threading.Lock()
         self._sync_mcp_names()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
@@ -1112,6 +1114,14 @@ class Controller:
         except Exception:  # noqa: BLE001
             self.agent.mcp_server_names = []
 
+    def _mcp_server_lock(self, server: str) -> threading.Lock:
+        with self._mcp_locks_guard:
+            lock = self._mcp_locks.get(server)
+            if lock is None:
+                lock = threading.Lock()
+                self._mcp_locks[server] = lock
+            return lock
+
     def _call_mcp(self, server: str, tool: str, arguments: dict[str, Any]) -> str:
         from freehand import acp_mcp, mcp
         try:
@@ -1122,6 +1132,9 @@ class Controller:
         if not spec or spec.get("_acp_removed"):
             avail = ", ".join(n for n, s in known.items() if not s.get("_acp_removed")) or "none"
             return f"mcp_call: unknown MCP server {server!r} (available: {avail})"
+        lock = self._mcp_server_lock(server)
+        while not lock.acquire(timeout=0.05):
+            self.agent._check_cancel()
         try:
             with mcp.open_client(server, spec, timeout=120.0) as client:
                 if tool == "__list__":
@@ -1136,6 +1149,24 @@ class Controller:
                 return f"mcp_call: error from {server}/{tool}: {text}" if res.get("isError") else text
         except mcp.McpError as exc:
             return f"mcp_call: {server}/{tool}: {exc}"
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _last_assistant_text(items: list[dict[str, Any]]) -> str:
+        for item in reversed(items):
+            if not isinstance(item, dict) or item.get("role") != "assistant":
+                continue
+            content = item.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [str(p.get("text") or "").strip() for p in content
+                         if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+                         and str(p.get("text") or "").strip()]
+                if parts:
+                    return "\n".join(parts)
+        return ""
 
     def _run_subagent(self, task: str, model: str | None, max_turns: int, read_only: bool,
                       stop_ev: threading.Event) -> str:
@@ -1149,6 +1180,7 @@ class Controller:
             "model": target_model,
             "reasoning_effort": parent_cfg.get("reasoning_effort"),
             "max_turns": max_turns,
+            "wrap_up_on_max_turns": True,
             "enable_read_tools": bool(parent_cfg.get("enable_read_tools")),
             "enable_edit_tool": False if read_only else bool(parent_cfg.get("enable_edit_tool")),
             "enable_mcp_tool": bool(parent_cfg.get("enable_mcp_tool")),
@@ -1192,10 +1224,13 @@ class Controller:
             done.set()
             watcher.join(1)
         m = child.meta
-        summary = str(m.get("finish_summary") or "(no summary)")
+        summary = str(m.get("finish_summary") or "").strip()
+        if not summary or summary.startswith("max_turns="):
+            fallback = self._last_assistant_text(child.items)
+            summary = fallback or f"(no summary; transcript at {child_dir / 'transcript.json'})"
         cost = f" cost=${m.get('cost_usd', 0):.4f}" if m.get("cost_known") else ""
         header = (f"[subagent model={child.cfg.get('model')} status={m.get('status')} "
-                  f"turns={m.get('turn', 0)} tools={m.get('tool_calls', 0)}{cost}]")
+                  f"turns={m.get('turn', 0)} tools={m.get('tool_calls', 0)}{cost} session={child_dir.name}]")
         return f"{header}\n{summary}"
 
     def configure(self, key: str, value: Any, *, persist_global: bool = True) -> None:

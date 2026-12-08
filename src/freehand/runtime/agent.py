@@ -250,6 +250,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_subagent_tool": False,
     "parallel_tool_execution": True,
     "inline_status_line": False,
+    "wrap_up_on_max_turns": False,
     "bash_deny_patterns": [],
     "cache_aware_compaction": False,
     "compaction_hint_ratio": 0.6,
@@ -2125,10 +2126,20 @@ class Agent:
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
+        wrapped_up = False
         while True:
             m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
-                return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
+            max_turns = int(self.cfg.get("max_turns") or 10**9)
+            if m["turn"] - start_turn >= max_turns:
+                if self.cfg.get("wrap_up_on_max_turns") and not wrapped_up:
+                    wrapped_up = True
+                    self.append_note(
+                        "[harness] Turn budget reached. Do NOT call any tools. Synthesize all verified findings, "
+                        "exact file:line citations, and remaining gaps from what you already read into a concise "
+                        "final report now."
+                    )
+                else:
+                    return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
@@ -2245,6 +2256,12 @@ class Agent:
             empty_replies = 0
             if progress is not None:
                 progress.observe(reply)
+            if wrapped_up and calls:
+                if reply:
+                    self.journal("assistant", text=reply)
+                self.save_transcript()
+                self.save_meta()
+                return "stopped_max_turns", reply.strip() or f"max_turns={self.cfg.get('max_turns')} reached"
             self.items.extend(new_items)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
@@ -2319,6 +2336,15 @@ class Agent:
 
             inline_status = bool(self.cfg.get("inline_status_line") and self.cfg.get("status_line", True) and prepared)
             status_text = self.status_line() if self.cfg.get("status_line", True) else ""
+            final_turn_nudge = ""
+            if (self.cfg.get("wrap_up_on_max_turns") and not wrapped_up and calls
+                    and max_turns >= 2 and m["turn"] - start_turn == max_turns - 1):
+                final_turn_nudge = (
+                    "[harness] 1 turn remaining in your turn budget. On the next turn do NOT call any tools; "
+                    "return your complete final findings summary now."
+                )
+                if status_text:
+                    status_text = status_text + "\n" + final_turn_nudge
             for idx, (entry, (result, diff)) in enumerate(zip(prepared, outcomes)):
                 _k, call, name, args, _err_res, cid = entry
                 wire_result = (result + "\n" + status_text) if (inline_status and idx == len(prepared) - 1) else result
@@ -2329,6 +2355,8 @@ class Agent:
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True) and not inline_status:
                 self.append_note(status_text)
+            elif final_turn_nudge and not status_text:
+                self.append_note(final_turn_nudge)
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
